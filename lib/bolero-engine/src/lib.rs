@@ -9,6 +9,7 @@ pub mod panic;
 #[cfg(kani)]
 #[path = "./noop/panic.rs"]
 pub mod panic;
+pub mod report;
 mod result;
 #[cfg(feature = "rng")]
 pub mod rng;
