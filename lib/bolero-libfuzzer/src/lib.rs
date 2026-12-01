@@ -12,7 +12,6 @@ pub mod fuzzer {
     use std::{
         ffi::CString,
         os::raw::{c_char, c_int},
-        sync::atomic,
     };
 
     extern "C" {
@@ -57,7 +56,6 @@ pub mod fuzzer {
             let options = &options;
             let mut cache = driver::cache::Cache::default();
             let mut report = GeneratorReport::default();
-            report.spawn_timer();
 
             let mut iteration = 0u64;
             start(&mut |slice: &[u8]| {
@@ -139,7 +137,6 @@ pub mod fuzzer {
             // TODO implement caching
             // let mut cache = driver::cache::Cache::default();
             let mut report = GeneratorReport::default();
-            report.spawn_timer();
 
             // extend the lifetime of the bytes so it can be stored in local storage
             let driver = bolero_engine::driver::bytes::Driver::new(&[][..], options);
@@ -199,26 +196,28 @@ pub mod fuzzer {
         }
     }
 
+    /// Prints how many inputs the generator rejects, at most once a second.
+    ///
+    /// Nothing here may first run at a time of the clock's choosing: this code
+    /// is instrumented, so its edges count as coverage of whichever input is
+    /// executing when they first run.  A thread ticking once a second (as this
+    /// used to) has its first wake-up credited to some input around the one
+    /// second mark, and a print held back until a second has passed does the
+    /// same on the fuzzing thread.  Either looks like the property discovering
+    /// something late.  So the first rejection prints at once, and later
+    /// prints, rate-limited by reading the clock, take the same branches.  The
+    /// clock is read only while the generator is rejecting inputs, so a
+    /// property whose generator accepts everything pays nothing for it.
     #[derive(Default)]
     struct GeneratorReport {
         total_runs: u64,
         window_runs: u64,
         total_valid: u64,
         window_valid: u64,
-        should_print: std::sync::Arc<atomic::AtomicBool>,
+        last_print: Option<std::time::Instant>,
     }
 
     impl GeneratorReport {
-        pub fn spawn_timer(&self) {
-            let should_print = self.should_print.clone();
-            std::thread::spawn(move || {
-                while std::sync::Arc::strong_count(&should_print) > 1 {
-                    std::thread::sleep(Duration::from_secs(1));
-                    should_print.store(true, atomic::Ordering::Relaxed);
-                }
-            });
-        }
-
         pub fn on_result(&mut self, is_valid: bool) {
             self.window_runs += 1;
             if is_valid {
@@ -230,9 +229,13 @@ pub mod fuzzer {
                 return;
             }
 
-            if !self.should_print.swap(false, atomic::Ordering::Relaxed) {
-                return;
+            let now = std::time::Instant::now();
+            if let Some(last) = self.last_print {
+                if now.duration_since(last) < Duration::from_secs(1) {
+                    return;
+                }
             }
+            self.last_print = Some(now);
 
             self.total_runs += self.window_runs;
             self.total_valid += self.window_valid;
