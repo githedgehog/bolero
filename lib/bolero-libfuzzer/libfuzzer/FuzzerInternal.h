@@ -105,6 +105,7 @@ private:
                   size_t Features = 0);
   void PrintStatusForNewUnit(const Unit &U, const char *Text);
   void CheckExitOnSrcPosOrItem();
+  void NotifyBoleroObserver(int Event);
 
   static void StaticDeathCallback();
   void DumpCurrentUnit(const char *Prefix);

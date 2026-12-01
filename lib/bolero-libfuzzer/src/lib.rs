@@ -1,10 +1,20 @@
 //! libfuzzer plugin for bolero
 //!
 //! This crate should not be used directly. Instead, use `bolero`.
+//!
+//! When a run ends, the engine publishes a [`bolero_engine::report::Report`]:
+//! a warning on stderr if coverage had not stopped growing, and the full
+//! report as JSON in the file `BOLERO_REPORT` names, if set.
+
+#[doc(hidden)]
+#[cfg(any(test, all(feature = "lib", fuzzing_libfuzzer)))]
+pub mod report;
 
 #[doc(hidden)]
 #[cfg(any(test, all(feature = "lib", fuzzing_libfuzzer)))]
 pub mod fuzzer {
+    use crate::report::{Event, Stats};
+    use bolero_engine::report::{Recorder, Totals};
     use bolero_engine::{
         driver, input, panic, Engine, Failure, Never, ScopedEngine, TargetLocation, Test,
     };
@@ -12,11 +22,18 @@ pub mod fuzzer {
     use std::{
         ffi::CString,
         os::raw::{c_char, c_int},
+        sync::{
+            atomic::{self, AtomicU64},
+            Mutex,
+        },
     };
 
     extern "C" {
         // entrypoint for libfuzzer
         pub fn LLVMFuzzerStartTest(a: c_int, b: *const *const c_char) -> c_int;
+
+        // added by bolero-fixes.patch
+        fn BoleroLibFuzzerSetObserver(observer: Option<extern "C" fn(c_int, *const Stats)>);
     }
 
     type TestFn<'a> = &'a mut dyn FnMut(&[u8]);
@@ -24,11 +41,49 @@ pub mod fuzzer {
     static mut TESTFN: Option<TestFn> = None;
 
     #[derive(Debug, Default)]
-    pub struct LibFuzzerEngine {}
+    pub struct LibFuzzerEngine {
+        target: String,
+    }
 
     impl LibFuzzerEngine {
-        pub fn new(_location: TargetLocation) -> Self {
-            Self::default()
+        pub fn new(location: TargetLocation) -> Self {
+            Self {
+                target: location.item_path(),
+            }
+        }
+    }
+
+    /// One fuzzer, and so one run, per process.
+    static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+    /// Exact counts for the report; [`GeneratorReport`] only prints a sample.
+    static GENERATED: AtomicU64 = AtomicU64::new(0);
+    static VALID: AtomicU64 = AtomicU64::new(0);
+
+    /// libFuzzer calls this from its fuzzing thread; see `report`.
+    extern "C" fn observe(event: c_int, stats: *const Stats) {
+        let (Some(event), Some(stats)) = (Event::from_raw(event), unsafe { stats.as_ref() }) else {
+            return;
+        };
+        let Ok(mut recorder) = RECORDER.lock() else {
+            return;
+        };
+        let Some(recorder) = recorder.as_mut() else {
+            return;
+        };
+        match event {
+            Event::Inited => recorder.start(&stats.snapshot()),
+            Event::New | Event::Reduce => recorder.progress(&stats.snapshot()),
+            Event::Done => recorder
+                .finish(
+                    &stats.snapshot(),
+                    Totals {
+                        budget: stats.budget(),
+                        generated: GENERATED.load(atomic::Ordering::Relaxed),
+                        valid: VALID.load(atomic::Ordering::Relaxed),
+                        slowest_input_secs: Some(stats.slowest_unit_secs),
+                    },
+                )
+                .publish(),
         }
     }
 
@@ -58,7 +113,7 @@ pub mod fuzzer {
             let mut report = GeneratorReport::default();
 
             let mut iteration = 0u64;
-            start(&mut |slice: &[u8]| {
+            start(self.target, &mut |slice: &[u8]| {
                 // Clear any on_failure callback from the previous iteration, then reset
                 // the per-iteration context fields before running this input.
                 bolero_engine::test_context::clear_on_failure();
@@ -145,7 +200,7 @@ pub mod fuzzer {
             let mut driver = Some(driver);
 
             let mut iteration = 0u64;
-            start(&mut |slice: &[u8]| {
+            start(self.target, &mut |slice: &[u8]| {
                 // extend the lifetime of the slice so it can be stored in TLS
                 let input: &'static [u8] = unsafe { core::mem::transmute::<&[u8], &[u8]>(slice) };
 
@@ -219,6 +274,10 @@ pub mod fuzzer {
 
     impl GeneratorReport {
         pub fn on_result(&mut self, is_valid: bool) {
+            GENERATED.fetch_add(1, atomic::Ordering::Relaxed);
+            if is_valid {
+                VALID.fetch_add(1, atomic::Ordering::Relaxed);
+            }
             self.window_runs += 1;
             if is_valid {
                 self.window_valid += 1;
@@ -251,7 +310,7 @@ pub mod fuzzer {
         }
     }
 
-    fn start<F: FnMut(&[u8])>(run_one_test: &mut F) -> Never {
+    fn start<F: FnMut(&[u8])>(target: String, run_one_test: &mut F) -> Never {
         unsafe {
             TESTFN = Some(std::mem::transmute::<TestFn, TestFn>(
                 run_one_test as &mut dyn FnMut(&[u8]),
@@ -295,6 +354,11 @@ pub mod fuzzer {
             .map(|arg| arg.as_ptr())
             .chain(Some(core::ptr::null())) // add a null pointer to the end
             .collect::<Vec<_>>();
+
+        if let Ok(mut recorder) = RECORDER.lock() {
+            *recorder = Some(Recorder::new("libfuzzer", target));
+        }
+        unsafe { BoleroLibFuzzerSetObserver(Some(observe)) };
 
         let res = unsafe { LLVMFuzzerStartTest(args.len() as c_int, c_args.as_ptr()) };
 

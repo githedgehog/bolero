@@ -45,6 +45,54 @@ bool RunningUserCallback = false;
 // Only one Fuzzer per process.
 static Fuzzer *F;
 
+// bolero: the numbers PrintStats prints, as a struct, so the engine can judge a
+// run without parsing text.  The layout and the event numbers are mirrored by
+// bolero-libfuzzer/src/report.rs; change both together.
+extern "C" {
+struct BoleroLibFuzzerStats {
+  uint64_t Runs;
+  uint64_t ElapsedMicros;
+  uint64_t Cov;
+  uint64_t Features;
+  uint64_t CorpusUnits;
+  uint64_t CorpusBytes;
+  uint64_t NewUnits;
+  uint64_t PeakRssMb;
+  uint64_t SlowestUnitSec;
+  uint64_t MaxTotalTimeSec;
+  uint64_t MaxRuns;
+};
+typedef void (*BoleroLibFuzzerObserver)(int Event,
+                                        const BoleroLibFuzzerStats *Stats);
+}
+enum BoleroLibFuzzerEvent {
+  kBoleroInited = 0, // the seed corpus has been replayed
+  kBoleroNew = 1,    // an input added coverage
+  kBoleroReduce = 2, // an input replaced a larger one with the same coverage
+  kBoleroDone = 3,   // the fuzzing loop ended (time or run budget)
+};
+static BoleroLibFuzzerObserver BoleroObserver = nullptr;
+
+void Fuzzer::NotifyBoleroObserver(int Event) {
+  if (!BoleroObserver)
+    return;
+  BoleroLibFuzzerStats S;
+  S.Runs = TotalNumberOfRuns;
+  S.ElapsedMicros =
+      duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
+          .count();
+  S.Cov = TPC.GetTotalPCCoverage();
+  S.Features = Corpus.NumFeatures();
+  S.CorpusUnits = Corpus.NumActiveUnits();
+  S.CorpusBytes = Corpus.SizeInBytes();
+  S.NewUnits = NumberOfNewUnitsAdded;
+  S.PeakRssMb = GetPeakRSSMb();
+  S.SlowestUnitSec = TimeOfLongestUnitInSeconds;
+  S.MaxTotalTimeSec = Options.MaxTotalTimeSec > 0 ? Options.MaxTotalTimeSec : 0;
+  S.MaxRuns = Options.MaxNumberOfRuns;
+  BoleroObserver(Event, &S);
+}
+
 // Leak detection is expensive, so we first check if there were more mallocs
 // than frees (using the sanitizer malloc hooks) and only then try to call lsan.
 struct MallocFreeTracer {
@@ -665,6 +713,7 @@ void Fuzzer::ReportNewCoverage(InputInfo *II, const Unit &U) {
   NumberOfNewUnitsAdded++;
   CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
   LastCorpusUpdateRun = TotalNumberOfRuns;
+  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
 }
 
 // Tries detecting a memory leak on the particular input that we have just
@@ -833,6 +882,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
   }
 
   PrintStats("INITED");
+  NotifyBoleroObserver(kBoleroInited);
   if (!Options.FocusFunction.empty()) {
     Printf("INFO: %zd/%zd inputs touch the focus function\n",
            Corpus.NumInputsThatTouchFocusFunction(), Corpus.size());
@@ -898,6 +948,7 @@ void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
   }
 
   PrintStats("DONE  ", "\n");
+  NotifyBoleroObserver(kBoleroDone);
   MD.PrintRecommendedDictionary();
 }
 
@@ -921,6 +972,13 @@ void Fuzzer::MinimizeCrashLoop(const Unit &U) {
 } // namespace fuzzer
 
 extern "C" {
+
+// bolero: register (or, with null, clear) the observer.  Call it before
+// FuzzerDriver; there is one Fuzzer per process and so one observer.
+ATTRIBUTE_INTERFACE void
+BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
+  fuzzer::BoleroObserver = Observer;
+}
 
 ATTRIBUTE_INTERFACE size_t
 LLVMFuzzerMutate(uint8_t *Data, size_t Size, size_t MaxSize) {
