@@ -9,6 +9,49 @@ use std::path::PathBuf;
 
 type ExhastiveDriver = Box<Object<exhaustive::Driver>>;
 
+/// Names more directories whose files are replayed as inputs, as a
+/// [`std::env::split_paths`] list.
+///
+/// A fuzzing engine may keep its corpus somewhere this engine cannot derive
+/// from the test's location: a campaign's own directory, or a test binary run
+/// from an archive, where `file!()` names a path that no longer exists. They
+/// are replayed after `crashes` and before `corpus` in the target's own work
+/// directory, in a random order, and how many depends on [`CORPUS_REPLAY_ENV`].
+pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
+
+/// How much of [`CORPUS_DIRS_ENV`] to replay: `sample` (the default) or `all`.
+///
+/// `sample` spends the test's own budget on them. Each replayed file counts as
+/// one of the test's iterations, so a test asking for 64 runs that many inputs
+/// whatever the corpus holds, the corpus first and generated inputs for the
+/// rest, and the time limit covers them as it covers generated inputs. The
+/// order is random, so successive runs work through a corpus larger than the
+/// budget.
+///
+/// `all` replays every file, untimed and on top of the test's own iterations:
+/// for a coverage run, where the corpus is the point.
+pub const CORPUS_REPLAY_ENV: &str = "BOLERO_CORPUS_REPLAY";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorpusReplay {
+    Sample,
+    All,
+}
+
+impl CorpusReplay {
+    fn from_env() -> Self {
+        Self::parse(std::env::var_os(CORPUS_REPLAY_ENV).as_deref())
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.map(|value| value.to_str()) {
+            None | Some(Some("" | "sample")) => Self::Sample,
+            Some(Some("all")) => Self::All,
+            Some(other) => panic!("{CORPUS_REPLAY_ENV} must be `sample` or `all`, not {other:?}"),
+        }
+    }
+}
+
 mod input;
 mod outcome;
 mod report;
@@ -25,6 +68,8 @@ pub struct TestEngine {
 struct NamedTest {
     name: String,
     data: input::Test,
+    /// Run whatever the test time limit says; see [`CORPUS_REPLAY_ENV`].
+    untimed: bool,
 }
 
 impl fmt::Display for NamedTest {
@@ -43,6 +88,69 @@ impl From<input::RngTest> for NamedTest {
         Self {
             name: String::new(),
             data: input::Test::Rng(value),
+            untimed: false,
+        }
+    }
+}
+
+/// Every file directly in `dir`, skipping dotfiles, as an input; nothing when
+/// `dir` is `None` or cannot be read.
+fn dir_tests(dir: Option<PathBuf>) -> impl Iterator<Item = NamedTest> {
+    dir.and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flat_map(move |dir| {
+            dir.filter_map(Result::ok)
+                .map(|item| item.path())
+                .filter(|path| path.is_file())
+                .filter(|path| {
+                    !path
+                        .file_name()
+                        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+                })
+                .map(move |path| NamedTest {
+                    name: format!("{}", path.display()),
+                    data: input::Test::File(input::FileTest { path }),
+                    untimed: false,
+                })
+        })
+}
+
+/// The inputs in every directory of a [`CORPUS_DIRS_ENV`]-style list, in
+/// order; empty entries and unreadable directories contribute nothing.
+fn listed_dir_tests(dirs: Option<std::ffi::OsString>) -> impl Iterator<Item = NamedTest> {
+    dirs.into_iter()
+        .flat_map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| dir_tests(Some(dir)))
+}
+
+/// Applies `mode` to the listed corpus: `Sample` shuffles it and spends the
+/// iteration budget on it first, `All` keeps every file and marks it untimed.
+/// Returns the inputs to replay and the iterations left for generated inputs.
+fn budget_listed_tests(
+    mut tests: Vec<NamedTest>,
+    iterations: usize,
+    mode: CorpusReplay,
+) -> (Vec<NamedTest>, usize) {
+    use rand::{
+        rngs::{StdRng, SysRng},
+        seq::SliceRandom,
+        SeedableRng,
+    };
+
+    match mode {
+        CorpusReplay::All => {
+            for test in &mut tests {
+                test.untimed = true;
+            }
+            (tests, iterations)
+        }
+        CorpusReplay::Sample => {
+            let mut rng = StdRng::try_from_rng(&mut SysRng).expect("failed to seed from the OS");
+            tests.shuffle(&mut rng);
+            tests.truncate(iterations);
+            let remaining = iterations - tests.len();
+            (tests, remaining)
         }
     }
 }
@@ -91,19 +199,14 @@ impl TestEngine {
         &self,
         sub_dirs: D,
     ) -> impl Iterator<Item = NamedTest> {
-        self.sub_dir(sub_dirs)
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .into_iter()
-            .flat_map(move |dir| {
-                dir.filter_map(Result::ok)
-                    .map(|item| item.path())
-                    .filter(|path| path.is_file())
-                    .filter(|path| !path.file_name().unwrap().to_str().unwrap().starts_with('.'))
-                    .map(move |path| NamedTest {
-                        name: format!("{}", path.display()),
-                        data: input::Test::File(input::FileTest { path }),
-                    })
-            })
+        dir_tests(self.sub_dir(sub_dirs))
+    }
+
+    /// The listed corpus to replay, and how many generated inputs remain.
+    fn listed_corpus_tests(&self, mode: CorpusReplay) -> (Vec<NamedTest>, usize) {
+        let iterations = self.rng_cfg.iterations_or_default();
+        let tests: Vec<_> = listed_dir_tests(std::env::var_os(CORPUS_DIRS_ENV)).collect();
+        budget_listed_tests(tests, iterations, mode)
     }
 
     fn seed_tests(&self) -> impl Iterator<Item = input::RngTest> {
@@ -113,13 +216,12 @@ impl TestEngine {
             .map(move |seed| input::RngTest { seed })
     }
 
-    fn rng_tests(&self) -> impl Iterator<Item = input::RngTest> {
+    fn rng_tests(&self, iterations: usize) -> impl Iterator<Item = input::RngTest> {
         use rand::{
             rngs::{StdRng, SysRng},
             Rng, SeedableRng,
         };
 
-        let iterations = self.rng_cfg.iterations_or_default();
         // use StdRng for high entropy seeds
         let mut seed_rng = StdRng::try_from_rng(&mut SysRng).expect("failed to seed from the OS");
 
@@ -133,21 +235,24 @@ impl TestEngine {
 
     #[cfg(fuzzing_random)]
     fn tests(&self) -> impl Iterator<Item = NamedTest> {
-        self.seed_tests()
-            .map(|t| t.into())
-            .chain(self.rng_tests().map(|t| t.into()))
+        self.seed_tests().map(|t| t.into()).chain(
+            self.rng_tests(self.rng_cfg.iterations_or_default())
+                .map(|t| t.into()),
+        )
     }
 
     #[cfg(not(fuzzing_random))]
     fn tests(&self) -> impl Iterator<Item = NamedTest> {
+        let (listed, generated) = self.listed_corpus_tests(CorpusReplay::from_env());
         self.seed_tests()
             .map(|t| t.into())
             .chain(self.file_tests(["crashes"].iter().cloned()))
             .chain(self.file_tests(["afl_state", "crashes"].iter().cloned()))
             .chain(self.file_tests(["afl_state", "hangs"].iter().cloned()))
+            .chain(listed)
             .chain(self.file_tests(["corpus"].iter().cloned()))
             .chain(self.file_tests(["afl_state", "queue"].iter().cloned()))
-            .chain(self.rng_tests().map(|t| t.into()))
+            .chain(self.rng_tests(generated).map(|t| t.into()))
     }
 
     fn run_with_value<T>(self, test: T, options: driver::Options) -> bolero_engine::Never
@@ -408,7 +513,7 @@ impl TestEngine {
         let _ctx_guard = bolero_engine::test_context::enter(ctx);
 
         for (iteration, input) in tests.enumerate() {
-            if let Some(test_time) = test_time {
+            if let Some(test_time) = test_time.filter(|_| !input.untimed) {
                 if start_time.elapsed() > test_time {
                     outcome.on_exit(outcome::ExitReason::MaxDurationExceeded {
                         limit: test_time,
@@ -555,5 +660,136 @@ impl bolero_engine::ScopedEngine for TestEngine {
     {
         self.run_with_scope(test, options);
         bolero_engine::panic::forward_panic(true);
+    }
+}
+
+#[cfg(test)]
+mod corpus_dirs_tests {
+    use super::*;
+
+    fn names(dirs: Option<std::ffi::OsString>) -> Vec<String> {
+        let mut names: Vec<_> = listed_dir_tests(dirs)
+            .map(|test| {
+                let input::Test::File(file) = test.data else {
+                    panic!("a listed directory yields only files");
+                };
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn every_listed_directory_is_read_and_dotfiles_are_not() {
+        let root = std::env::temp_dir().join(format!("bolero-corpus-dirs-{}", std::process::id()));
+        let (corpus, artifacts) = (root.join("corpus"), root.join("artifacts"));
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::create_dir_all(artifacts.join("nested")).unwrap();
+        std::fs::write(corpus.join("a"), b"a").unwrap();
+        std::fs::write(corpus.join(".lock"), b"").unwrap();
+        std::fs::write(artifacts.join("crash-b"), b"b").unwrap();
+
+        let missing = root.join("missing");
+        let list = std::env::join_paths([&artifacts, &missing, &corpus]).unwrap();
+        let with_empty =
+            std::env::join_paths([artifacts.as_path(), std::path::Path::new(""), &corpus]).unwrap();
+
+        assert_eq!(names(Some(list)), ["a", "crash-b"]);
+        assert_eq!(names(Some(with_empty)), ["a", "crash-b"]);
+        assert!(names(None).is_empty());
+        assert!(names(Some("".into())).is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn files(n: usize) -> Vec<NamedTest> {
+        (0..n)
+            .map(|i| NamedTest {
+                name: i.to_string(),
+                data: input::Test::File(input::FileTest {
+                    path: PathBuf::from(i.to_string()),
+                }),
+                untimed: false,
+            })
+            .collect()
+    }
+
+    fn sorted_names(tests: &[NamedTest]) -> Vec<usize> {
+        let mut names: Vec<usize> = tests.iter().map(|t| t.name.parse().unwrap()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn a_sample_spends_the_iteration_budget_on_the_corpus_first() {
+        let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::Sample);
+        assert_eq!(replayed.len(), 16);
+        assert_eq!(generated, 0);
+        assert!(replayed.iter().all(|t| !t.untimed));
+        let names = sorted_names(&replayed);
+        assert!(names.windows(2).all(|w| w[0] != w[1]), "no input twice");
+        assert!(names.iter().all(|&n| n < 100));
+    }
+
+    #[test]
+    fn a_small_corpus_leaves_the_rest_of_the_budget_to_generated_inputs() {
+        let (replayed, generated) = budget_listed_tests(files(5), 16, CorpusReplay::Sample);
+        assert_eq!(sorted_names(&replayed), [0, 1, 2, 3, 4]);
+        assert_eq!(generated, 11);
+
+        let (replayed, generated) = budget_listed_tests(files(5), usize::MAX, CorpusReplay::Sample);
+        assert_eq!(replayed.len(), 5);
+        assert_eq!(generated, usize::MAX - 5);
+    }
+
+    #[test]
+    fn a_sample_is_not_always_the_same_prefix() {
+        let first = |_| {
+            budget_listed_tests(files(1000), 8, CorpusReplay::Sample).0[0]
+                .name
+                .clone()
+        };
+        let firsts: std::collections::BTreeSet<String> = (0..16).map(first).collect();
+        assert!(
+            firsts.len() > 1,
+            "16 shuffles of 1000 inputs all began with {firsts:?}"
+        );
+    }
+
+    #[test]
+    fn all_replays_every_file_untimed_and_keeps_the_budget() {
+        let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::All);
+        assert_eq!(sorted_names(&replayed), (0..100).collect::<Vec<_>>());
+        assert!(replayed.iter().all(|t| t.untimed));
+        assert_eq!(generated, 16);
+    }
+
+    #[test]
+    fn the_replay_mode_parses_and_defaults_to_sample() {
+        use std::ffi::OsStr;
+        assert_eq!(CorpusReplay::parse(None), CorpusReplay::Sample);
+        assert_eq!(
+            CorpusReplay::parse(Some(OsStr::new(""))),
+            CorpusReplay::Sample
+        );
+        assert_eq!(
+            CorpusReplay::parse(Some(OsStr::new("sample"))),
+            CorpusReplay::Sample
+        );
+        assert_eq!(
+            CorpusReplay::parse(Some(OsStr::new("all"))),
+            CorpusReplay::All
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be `sample` or `all`")]
+    fn an_unknown_replay_mode_is_an_error() {
+        CorpusReplay::parse(Some(std::ffi::OsStr::new("everything")));
     }
 }
