@@ -81,6 +81,8 @@ pub mod fuzzer {
                         generated: GENERATED.load(atomic::Ordering::Relaxed),
                         valid: VALID.load(atomic::Ordering::Relaxed),
                         slowest_input_secs: Some(stats.slowest_unit_secs),
+                        plateau: stats.plateau_rule(),
+                        stopped_on_plateau: stats.stopped_on_plateau(),
                     },
                 )
                 .publish(),

@@ -28,6 +28,9 @@ struct FuzzingOptions {
   bool IgnoreOOMs = true;
   bool IgnoreCrashes = false;
   int MaxTotalTimeSec = 0;
+  // bolero: see -plateau_doublings and -plateau_min_runs.
+  int PlateauDoublings = 0;
+  size_t PlateauMinRuns = 16384;
   int RssLimitMb = 0;
   int MallocLimitMb = 0;
   bool DoCrossOver = true;

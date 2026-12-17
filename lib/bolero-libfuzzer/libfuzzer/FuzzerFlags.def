@@ -55,6 +55,13 @@ FUZZER_FLAG_INT(timeout_exitcode, 70, "When libFuzzer reports a timeout "
   "this exit code will be used.")
 FUZZER_FLAG_INT(max_total_time, 0, "If positive, indicates the maximal total "
                                    "time in seconds to run the fuzzer.")
+FUZZER_FLAG_INT(plateau_doublings, 0, "bolero: if positive, stop fuzzing once "
+  "edge coverage has not grown for this many doublings of the executions "
+  "since the seed corpus was replayed: with 2, no new edge in the last three "
+  "quarters of them.  Waits for -plateau_min_runs executions first.")
+FUZZER_FLAG_INT(plateau_min_runs, 16384, "bolero: executions after the seed "
+  "corpus before -plateau_doublings may stop a run, and before a run's "
+  "coverage is judged at all.")
 FUZZER_FLAG_INT(help, 0, "Print help.")
 FUZZER_FLAG_INT(fork, 0, "Experimental mode where fuzzing happens "
                 "in a subprocess")

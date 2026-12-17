@@ -61,6 +61,9 @@ struct BoleroLibFuzzerStats {
   uint64_t SlowestUnitSec;
   uint64_t MaxTotalTimeSec;
   uint64_t MaxRuns;
+  uint64_t PlateauDoublings;
+  uint64_t PlateauMinRuns;
+  uint64_t StoppedOnPlateau;
 };
 typedef void (*BoleroLibFuzzerObserver)(int Event,
                                         const BoleroLibFuzzerStats *Stats);
@@ -69,7 +72,7 @@ enum BoleroLibFuzzerEvent {
   kBoleroInited = 0, // the seed corpus has been replayed
   kBoleroNew = 1,    // an input added coverage
   kBoleroReduce = 2, // an input replaced a larger one with the same coverage
-  kBoleroDone = 3,   // the fuzzing loop ended (time or run budget)
+  kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
 };
 static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 
@@ -90,7 +93,28 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
   S.SlowestUnitSec = TimeOfLongestUnitInSeconds;
   S.MaxTotalTimeSec = Options.MaxTotalTimeSec > 0 ? Options.MaxTotalTimeSec : 0;
   S.MaxRuns = Options.MaxNumberOfRuns;
+  S.PlateauDoublings = Options.PlateauDoublings > 0 ? Options.PlateauDoublings : 0;
+  S.PlateauMinRuns = Options.PlateauMinRuns;
+  S.StoppedOnPlateau = BoleroStoppedOnPlateau;
   BoleroObserver(Event, &S);
+}
+
+// bolero: edge coverage has not grown for -plateau_doublings doublings of the
+// executions since the seed corpus, and there have been -plateau_min_runs of
+// them.  Coverage grows in a few discrete steps, so this counts executions
+// since the last step rather than judging a slope; it compares doublings rather
+// than a fixed window because the gaps between steps grow with the run.
+bool Fuzzer::BoleroPlateaued() const {
+  if (Options.PlateauDoublings <= 0)
+    return false;
+  size_t Runs = TotalNumberOfRuns - BoleroInitedRun;
+  if (Runs < Options.PlateauMinRuns)
+    return false;
+  size_t LastGain =
+      BoleroLastEdgeRun > BoleroInitedRun ? BoleroLastEdgeRun - BoleroInitedRun
+                                          : 0;
+  int Shift = Options.PlateauDoublings < 63 ? Options.PlateauDoublings : 63;
+  return LastGain <= (Runs >> Shift);
 }
 
 // Leak detection is expensive, so we first check if there were more mallocs
@@ -713,6 +737,10 @@ void Fuzzer::ReportNewCoverage(InputInfo *II, const Unit &U) {
   NumberOfNewUnitsAdded++;
   CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
   LastCorpusUpdateRun = TotalNumberOfRuns;
+  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
+    BoleroLastEdges = TPC.GetTotalPCCoverage();
+    BoleroLastEdgeRun = TotalNumberOfRuns;
+  }
   NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
 }
 
@@ -882,6 +910,9 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
   }
 
   PrintStats("INITED");
+  BoleroInitedRun = TotalNumberOfRuns;
+  BoleroLastEdgeRun = TotalNumberOfRuns;
+  BoleroLastEdges = TPC.GetTotalPCCoverage();
   NotifyBoleroObserver(kBoleroInited);
   if (!Options.FocusFunction.empty()) {
     Printf("INFO: %zd/%zd inputs touch the focus function\n",
@@ -927,6 +958,15 @@ void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
       break;
     if (TimedOut())
       break;
+    if (BoleroPlateaued()) {
+      BoleroStoppedOnPlateau = true;
+      Printf("INFO: bolero: edge coverage last grew at execution %zd of %zd "
+             "after the seed corpus; stopping on a plateau "
+             "(-plateau_doublings=%d)\n",
+             BoleroLastEdgeRun - BoleroInitedRun,
+             TotalNumberOfRuns - BoleroInitedRun, Options.PlateauDoublings);
+      break;
+    }
 
     // Update TmpMaxMutationLen
     if (Options.LenControl) {
