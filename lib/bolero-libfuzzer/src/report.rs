@@ -6,7 +6,7 @@
 //! fuzzing loop ends (`DONE`).  This maps those onto a
 //! [`Recorder`](bolero_engine::report::Recorder)'s start, progress and finish.
 
-use bolero_engine::report::{Budget, Snapshot};
+use bolero_engine::report::{Budget, PlateauRule, Snapshot};
 
 /// Mirrors `BoleroLibFuzzerStats` in the patched `FuzzerLoop.cpp`.
 #[repr(C)]
@@ -26,6 +26,12 @@ pub struct Stats {
     pub max_total_time_secs: u64,
     /// `-runs`, or `u64::MAX` when unlimited.
     pub max_runs: u64,
+    /// `-plateau_doublings`, or 0 when a plateau does not stop the run.
+    pub plateau_doublings: u64,
+    /// `-plateau_min_runs`.
+    pub plateau_min_runs: u64,
+    /// 1 if the run stopped on a plateau rather than its budget.
+    pub stopped_on_plateau: u64,
 }
 
 impl Stats {
@@ -46,6 +52,24 @@ impl Stats {
             max_time_secs: Some(self.max_total_time_secs).filter(|&t| t != 0),
             max_runs: Some(self.max_runs).filter(|&r| r != u64::MAX),
         }
+    }
+
+    /// The rule the run's coverage is judged by.  A run that a plateau does
+    /// not stop is still judged by the default number of doublings, with the
+    /// floor it was given.
+    pub fn plateau_rule(&self) -> PlateauRule {
+        let default = PlateauRule::default();
+        PlateauRule {
+            quiet_doublings: u32::try_from(self.plateau_doublings)
+                .ok()
+                .filter(|&d| d != 0)
+                .unwrap_or(default.quiet_doublings),
+            min_runs: self.plateau_min_runs,
+        }
+    }
+
+    pub fn stopped_on_plateau(&self) -> bool {
+        self.stopped_on_plateau != 0
     }
 }
 
@@ -92,6 +116,34 @@ mod tests {
             Budget {
                 max_time_secs: Some(60),
                 max_runs: Some(0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_plateau_that_does_not_stop_is_judged_by_the_default() {
+        let judged = Stats {
+            plateau_doublings: 0,
+            plateau_min_runs: 100,
+            ..Stats::default()
+        };
+        assert_eq!(
+            judged.plateau_rule(),
+            PlateauRule {
+                quiet_doublings: PlateauRule::default().quiet_doublings,
+                min_runs: 100
+            }
+        );
+        let stopping = Stats {
+            plateau_doublings: 3,
+            plateau_min_runs: 16384,
+            ..Stats::default()
+        };
+        assert_eq!(
+            stopping.plateau_rule(),
+            PlateauRule {
+                quiet_doublings: 3,
+                min_runs: 16384
             }
         );
     }

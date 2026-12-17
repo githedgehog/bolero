@@ -106,6 +106,7 @@ private:
   void PrintStatusForNewUnit(const Unit &U, const char *Text);
   void CheckExitOnSrcPosOrItem();
   void NotifyBoleroObserver(int Event);
+  bool BoleroPlateaued() const;
 
   static void StaticDeathCallback();
   void DumpCurrentUnit(const char *Prefix);
@@ -122,6 +123,12 @@ private:
   size_t NumberOfNewUnitsAdded = 0;
 
   size_t LastCorpusUpdateRun = 0;
+  // bolero: where fuzzing proper started (after the seed corpus) and where
+  // edge coverage last grew, in executions; for -plateau_doublings.
+  size_t BoleroInitedRun = 0;
+  size_t BoleroLastEdgeRun = 0;
+  size_t BoleroLastEdges = 0;
+  bool BoleroStoppedOnPlateau = false;
 
   bool HasMoreMallocsThanFrees = false;
   size_t NumberOfLeakDetectionAttempts = 0;

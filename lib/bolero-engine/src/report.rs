@@ -21,20 +21,67 @@
 //! plateau carry over between machines and between a loaded and an idle CI
 //! runner; seconds do not.  Seconds are recorded beside them because budgets
 //! are set in seconds.
+//!
+//! Edge coverage grows in a handful of discrete steps, each one input that
+//! reached new code, and the gaps between steps grow as a run goes on.  So the
+//! verdict asks how many doublings of the run have passed since the last step
+//! (see [`PlateauRule`]), not how steep the curve is or how much of the growth
+//! came when.  How many edges a step added says how much code sat behind a
+//! branch, not how productive the fuzzer still is; it is not judged.
 
 use core::fmt::{self, Write as _};
 
 /// Set this to a file path to get each run's [`Report`] as JSON.
 pub const REPORT_ENV: &str = "BOLERO_REPORT";
 
-/// A run with fewer mutated executions than this cannot be judged.  A few
-/// hundred executions is what a whole-pipeline property manages in a minute;
-/// its coverage curve says more about the seed corpus than about the property.
-pub const MIN_JUDGED_RUNS: u64 = 1000;
+/// When a run's edge coverage counts as having stopped growing.
+///
+/// A run of `n` executions after the seed corpus, whose edge coverage last grew
+/// at execution `g`, has been quiet for `log2(n / g)` doublings.  It has
+///
+/// - plateaued once it has been quiet for `quiet_doublings` doublings and has
+///   run `min_runs` executions;
+/// - is still discovering if coverage grew within the last doubling (`g > n/2`);
+/// - is inconclusive in between, or when it is too short to judge.
+///
+/// The defaults (two doublings, 2^14 executions) come from replaying the
+/// stopping rule over a 60-second campaign of 744 properties: it would have
+/// stopped half of them early, and 18 of those went on to find a new edge
+/// before the minute was out.  Coverage steps come in bursts, so a single
+/// quiet doubling is weak evidence, and most early false stops fall below
+/// about 2^14 executions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlateauRule {
+    pub quiet_doublings: u32,
+    pub min_runs: u64,
+}
 
-/// Coverage that last grew within this final fraction of a run's executions is
-/// still growing.
-pub const DISCOVERING_TAIL: f64 = 0.2;
+impl Default for PlateauRule {
+    fn default() -> Self {
+        Self {
+            quiet_doublings: 2,
+            min_runs: 1 << 14,
+        }
+    }
+}
+
+impl PlateauRule {
+    /// The verdict on a run of `fuzz_runs` executions whose edge coverage last
+    /// grew at `last_gain` (counted from the start of fuzzing; `None` if it
+    /// never grew).
+    pub fn judge(&self, fuzz_runs: u64, last_gain: Option<u64>) -> Verdict {
+        let last_gain = last_gain.unwrap_or(0);
+        if fuzz_runs > 0 && last_gain > fuzz_runs / 2 {
+            Verdict::Discovering
+        } else if fuzz_runs >= self.min_runs
+            && last_gain <= fuzz_runs >> self.quiet_doublings.min(63)
+        {
+            Verdict::Plateaued
+        } else {
+            Verdict::Inconclusive
+        }
+    }
+}
 
 /// The fuzzer's counters at one moment.
 ///
@@ -73,6 +120,10 @@ pub struct Totals {
     /// Of those, the ones it accepted.
     pub valid: u64,
     pub slowest_input_secs: Option<u64>,
+    /// The rule the verdict is judged by.
+    pub plateau: PlateauRule,
+    /// The run ended because it plateaued, not because its budget ran out.
+    pub stopped_on_plateau: bool,
 }
 
 /// One point on the coverage curve.
@@ -154,15 +205,16 @@ impl Recorder {
     }
 }
 
-/// Whether the run's budget looks long enough.
+/// Whether the run's budget looks long enough; see [`PlateauRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Coverage stopped growing well before the end of the run.
+    /// Edge coverage has not grown for the rule's quiet doublings.
     Plateaued,
-    /// Coverage was still growing near the end; a longer run would likely find
-    /// more.
+    /// Edge coverage grew within the last doubling of the run; a longer run
+    /// would likely find more.
     Discovering,
-    /// Too few executions to tell, or no coverage to judge.
+    /// Quiet for too few doublings to call a plateau, too few executions to
+    /// judge, or no coverage counters at all.
     Inconclusive,
 }
 
@@ -214,15 +266,12 @@ impl Report {
         let last_edge_gain = last_gain(&start, &trajectory, |p| p.edges);
         let last_feature_gain = last_gain(&start, &trajectory, |p| p.features);
         let fuzz_runs = end.runs.saturating_sub(start.runs);
-        let verdict = if end.edges.is_none() || fuzz_runs < MIN_JUDGED_RUNS {
+        let verdict = if end.edges.is_none() {
             Verdict::Inconclusive
         } else {
-            match last_edge_gain {
-                Some(gain) if quiet_fraction(gain.runs, fuzz_runs) < DISCOVERING_TAIL => {
-                    Verdict::Discovering
-                }
-                _ => Verdict::Plateaued,
-            }
+            totals
+                .plateau
+                .judge(fuzz_runs, last_edge_gain.map(|gain| gain.runs))
         };
         Self {
             engine,
@@ -249,6 +298,15 @@ impl Report {
             Some(gain) => quiet_fraction(gain.runs, self.fuzz_runs()),
             None => 1.0,
         }
+    }
+
+    /// Doublings of the run since edge coverage last grew, `log2(n / g)`;
+    /// `None` when it never grew (or the run is empty), which is as quiet as a
+    /// run of that length can be.
+    pub fn quiet_doublings(&self) -> Option<f64> {
+        let gain = self.last_edge_gain?;
+        let runs = self.fuzz_runs();
+        (gain.runs > 0 && runs > 0).then(|| (runs as f64 / gain.runs as f64).log2())
     }
 
     /// The one-line warning to print, if the run warrants one.
@@ -279,12 +337,24 @@ impl Report {
             Verdict::Inconclusive if self.end.edges.is_none() => None,
             // `-runs=0` and the like replay the corpus without fuzzing.
             Verdict::Inconclusive if self.fuzz_runs() == 0 => None,
+            Verdict::Inconclusive if self.fuzz_runs() < self.totals.plateau.min_runs => {
+                Some(format!(
+                    "WARNING: bolero: {}: only {} executions after the seed corpus{}; \
+                     too few to tell whether coverage has stopped growing",
+                    self.target,
+                    self.fuzz_runs(),
+                    budget,
+                ))
+            }
             Verdict::Inconclusive => Some(format!(
-                "WARNING: bolero: {}: only {} executions after the seed corpus{}; \
-                 too few to tell whether coverage has stopped growing",
+                "WARNING: bolero: {}: edge coverage last grew at execution {} of {}{}; \
+                 too recently to call a plateau ({} quiet doublings), too long ago to \
+                 call it still growing",
                 self.target,
+                self.last_edge_gain.map_or(0, |gain| gain.runs),
                 self.fuzz_runs(),
                 budget,
+                self.totals.plateau.quiet_doublings,
             )),
         }
     }
@@ -320,7 +390,7 @@ impl Report {
     }
 
     fn write_json(&self, out: &mut String) -> fmt::Result {
-        write!(out, "{{\"schema\":1,\"engine\":")?;
+        write!(out, "{{\"schema\":2,\"engine\":")?;
         write_json_str(out, self.engine)?;
         write!(out, ",\"target\":")?;
         write_json_str(out, &self.target)?;
@@ -334,10 +404,19 @@ impl Report {
         )?;
         write!(
             out,
-            ",\"fuzz_runs\":{},\"quiet_fraction\":{:.4}",
+            ",\"plateau_doublings\":{},\"plateau_min_runs\":{},\"stopped_on_plateau\":{}",
+            t.plateau.quiet_doublings, t.plateau.min_runs, t.stopped_on_plateau,
+        )?;
+        write!(
+            out,
+            ",\"fuzz_runs\":{},\"quiet_fraction\":{:.4},\"quiet_doublings\":",
             self.fuzz_runs(),
             self.quiet_fraction()
         )?;
+        match self.quiet_doublings() {
+            Some(d) => write!(out, "{d:.3}")?,
+            None => out.push_str("null"),
+        }
         write!(out, ",\"last_edge_gain\":")?;
         write_gain(out, self.last_edge_gain)?;
         write!(out, ",\"last_feature_gain\":")?;
@@ -474,6 +553,12 @@ mod tests {
             generated: 10,
             valid: 9,
             slowest_input_secs: None,
+            // A floor small enough for the hand-written curves below.
+            plateau: PlateauRule {
+                quiet_doublings: 2,
+                min_runs: 1_000,
+            },
+            stopped_on_plateau: false,
         }
     }
 
@@ -551,11 +636,74 @@ mod tests {
     fn too_few_runs_is_inconclusive() {
         let r = run(&[
             snap(3_000, 30, 50, 80),
-            snap(3_150, 58, 51, 81),
+            snap(3_020, 31, 51, 81),
             snap(3_179, 60, 51, 81),
         ]);
         assert_eq!(r.verdict, Verdict::Inconclusive);
         assert!(r.warning().expect("warns").contains("only 179 executions"));
+    }
+
+    #[test]
+    fn growth_within_the_last_doubling_is_discovering_however_short_the_run() {
+        let r = run(&[
+            snap(3_000, 30, 50, 80),
+            snap(3_150, 58, 51, 81),
+            snap(3_179, 60, 51, 81),
+        ]);
+        assert_eq!(r.verdict, Verdict::Discovering);
+    }
+
+    #[test]
+    fn quiet_for_one_doubling_but_not_two_is_inconclusive() {
+        let r = run(&[
+            snap(0, 0, 50, 80),
+            snap(3_000, 18, 51, 81),
+            snap(10_000, 60, 51, 81),
+        ]);
+        assert_eq!(r.verdict, Verdict::Inconclusive);
+        let quiet = r.quiet_doublings().expect("grew");
+        assert!((quiet - (10_000f64 / 3_000f64).log2()).abs() < 1e-9);
+        let warning = r.warning().expect("warns");
+        assert!(
+            warning.contains("last grew at execution 3000 of 10000"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn the_rule_at_its_boundaries() {
+        let rule = PlateauRule {
+            quiet_doublings: 2,
+            min_runs: 1_000,
+        };
+        // Exactly two doublings quiet, at the floor.
+        assert_eq!(rule.judge(1_000, Some(250)), Verdict::Plateaued);
+        assert_eq!(rule.judge(1_000, Some(251)), Verdict::Inconclusive);
+        // Exactly one doubling quiet is not yet "still growing".
+        assert_eq!(rule.judge(1_000, Some(500)), Verdict::Inconclusive);
+        assert_eq!(rule.judge(1_000, Some(501)), Verdict::Discovering);
+        // Below the floor, quiet is not enough.
+        assert_eq!(rule.judge(999, None), Verdict::Inconclusive);
+        assert_eq!(rule.judge(1_000, None), Verdict::Plateaued);
+        assert_eq!(rule.judge(0, None), Verdict::Inconclusive);
+        // A huge doubling count cannot overflow the shift.
+        let strict = PlateauRule {
+            quiet_doublings: 200,
+            min_runs: 0,
+        };
+        assert_eq!(strict.judge(u64::MAX, None), Verdict::Plateaued);
+        assert_eq!(strict.judge(u64::MAX, Some(2)), Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn the_default_rule_is_two_doublings_after_two_to_the_fourteen() {
+        assert_eq!(
+            PlateauRule::default(),
+            PlateauRule {
+                quiet_doublings: 2,
+                min_runs: 16_384
+            }
+        );
     }
 
     #[test]
@@ -600,7 +748,13 @@ mod tests {
         let json = r.to_json();
         assert!(
             json.starts_with(
-                r#"{"schema":1,"engine":"test","target":"a\"b\\c\u000a","verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
+                r#"{"schema":2,"engine":"test","target":"a\"b\\c\u000a","verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""plateau_doublings":2,"plateau_min_runs":1000,"stopped_on_plateau":false,"fuzz_runs":10000,"quiet_fraction":1.0000,"quiet_doublings":null,"#
             ),
             "{json}"
         );

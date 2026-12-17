@@ -1,4 +1,4 @@
-diff -ruN libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
+diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
 index f653fe3..678573e 100644
 --- libfuzzer/FuzzerCommand.h
 +++ b/libfuzzer/FuzzerCommand.h
@@ -46,21 +46,65 @@ index f653fe3..678573e 100644
    }
  
  private:
-diff -ruN libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
+diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
+--- libfuzzer/FuzzerDriver.cpp
++++ b/libfuzzer/FuzzerDriver.cpp
+@@ -687,6 +687,9 @@ int FuzzerDriver(int *argc, char ***argv
+   Options.IgnoreOOMs = Flags.ignore_ooms;
+   Options.IgnoreCrashes = Flags.ignore_crashes;
+   Options.MaxTotalTimeSec = Flags.max_total_time;
++  Options.PlateauDoublings = Flags.plateau_doublings;
++  if (Flags.plateau_min_runs >= 0)
++    Options.PlateauMinRuns = Flags.plateau_min_runs;
+   Options.DoCrossOver = Flags.cross_over;
+   Options.CrossOverUniformDist = Flags.cross_over_uniform_dist;
+   Options.MutateDepth = Flags.mutate_depth;
+diff -ruNp libfuzzer/FuzzerFlags.def b/libfuzzer/FuzzerFlags.def
+--- libfuzzer/FuzzerFlags.def
++++ b/libfuzzer/FuzzerFlags.def
+@@ -55,6 +55,13 @@ FUZZER_FLAG_INT(timeout_exitcode, 70, "W
+   "this exit code will be used.")
+ FUZZER_FLAG_INT(max_total_time, 0, "If positive, indicates the maximal total "
+                                    "time in seconds to run the fuzzer.")
++FUZZER_FLAG_INT(plateau_doublings, 0, "bolero: if positive, stop fuzzing once "
++  "edge coverage has not grown for this many doublings of the executions "
++  "since the seed corpus was replayed: with 2, no new edge in the last three "
++  "quarters of them.  Waits for -plateau_min_runs executions first.")
++FUZZER_FLAG_INT(plateau_min_runs, 16384, "bolero: executions after the seed "
++  "corpus before -plateau_doublings may stop a run, and before a run's "
++  "coverage is judged at all.")
+ FUZZER_FLAG_INT(help, 0, "Print help.")
+ FUZZER_FLAG_INT(fork, 0, "Experimental mode where fuzzing happens "
+                 "in a subprocess")
+diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
-@@ -105,6 +105,7 @@ private:
+@@ -105,6 +105,8 @@ private:
                    size_t Features = 0);
    void PrintStatusForNewUnit(const Unit &U, const char *Text);
    void CheckExitOnSrcPosOrItem();
 +  void NotifyBoleroObserver(int Event);
++  bool BoleroPlateaued() const;
  
    static void StaticDeathCallback();
    void DumpCurrentUnit(const char *Prefix);
-diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
+@@ -121,6 +123,12 @@ private:
+   size_t NumberOfNewUnitsAdded = 0;
+ 
+   size_t LastCorpusUpdateRun = 0;
++  // bolero: where fuzzing proper started (after the seed corpus) and where
++  // edge coverage last grew, in executions; for -plateau_doublings.
++  size_t BoleroInitedRun = 0;
++  size_t BoleroLastEdgeRun = 0;
++  size_t BoleroLastEdges = 0;
++  bool BoleroStoppedOnPlateau = false;
+ 
+   bool HasMoreMallocsThanFrees = false;
+   size_t NumberOfLeakDetectionAttempts = 0;
+diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 --- libfuzzer/FuzzerLoop.cpp
 +++ b/libfuzzer/FuzzerLoop.cpp
-@@ -45,6 +45,54 @@ bool RunningUserCallback = false;
+@@ -45,6 +45,78 @@ bool RunningUserCallback = false;
  // Only one Fuzzer per process.
  static Fuzzer *F;
  
@@ -80,6 +124,9 @@ diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  uint64_t SlowestUnitSec;
 +  uint64_t MaxTotalTimeSec;
 +  uint64_t MaxRuns;
++  uint64_t PlateauDoublings;
++  uint64_t PlateauMinRuns;
++  uint64_t StoppedOnPlateau;
 +};
 +typedef void (*BoleroLibFuzzerObserver)(int Event,
 +                                        const BoleroLibFuzzerStats *Stats);
@@ -88,7 +135,7 @@ diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  kBoleroInited = 0, // the seed corpus has been replayed
 +  kBoleroNew = 1,    // an input added coverage
 +  kBoleroReduce = 2, // an input replaced a larger one with the same coverage
-+  kBoleroDone = 3,   // the fuzzing loop ended (time or run budget)
++  kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
 +};
 +static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 +
@@ -109,29 +156,73 @@ diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  S.SlowestUnitSec = TimeOfLongestUnitInSeconds;
 +  S.MaxTotalTimeSec = Options.MaxTotalTimeSec > 0 ? Options.MaxTotalTimeSec : 0;
 +  S.MaxRuns = Options.MaxNumberOfRuns;
++  S.PlateauDoublings = Options.PlateauDoublings > 0 ? Options.PlateauDoublings : 0;
++  S.PlateauMinRuns = Options.PlateauMinRuns;
++  S.StoppedOnPlateau = BoleroStoppedOnPlateau;
 +  BoleroObserver(Event, &S);
++}
++
++// bolero: edge coverage has not grown for -plateau_doublings doublings of the
++// executions since the seed corpus, and there have been -plateau_min_runs of
++// them.  Coverage grows in a few discrete steps, so this counts executions
++// since the last step rather than judging a slope; it compares doublings rather
++// than a fixed window because the gaps between steps grow with the run.
++bool Fuzzer::BoleroPlateaued() const {
++  if (Options.PlateauDoublings <= 0)
++    return false;
++  size_t Runs = TotalNumberOfRuns - BoleroInitedRun;
++  if (Runs < Options.PlateauMinRuns)
++    return false;
++  size_t LastGain =
++      BoleroLastEdgeRun > BoleroInitedRun ? BoleroLastEdgeRun - BoleroInitedRun
++                                          : 0;
++  int Shift = Options.PlateauDoublings < 63 ? Options.PlateauDoublings : 63;
++  return LastGain <= (Runs >> Shift);
 +}
 +
  // Leak detection is expensive, so we first check if there were more mallocs
  // than frees (using the sanitizer malloc hooks) and only then try to call lsan.
  struct MallocFreeTracer {
-@@ -665,6 +713,7 @@ void Fuzzer::ReportNewCoverage(InputInfo *II, const Unit &U) {
+@@ -665,6 +737,11 @@ void Fuzzer::ReportNewCoverage(InputInfo
    NumberOfNewUnitsAdded++;
    CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
    LastCorpusUpdateRun = TotalNumberOfRuns;
++  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
++    BoleroLastEdges = TPC.GetTotalPCCoverage();
++    BoleroLastEdgeRun = TotalNumberOfRuns;
++  }
 +  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
  }
  
  // Tries detecting a memory leak on the particular input that we have just
-@@ -833,6 +882,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
+@@ -833,6 +910,10 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
    }
  
    PrintStats("INITED");
++  BoleroInitedRun = TotalNumberOfRuns;
++  BoleroLastEdgeRun = TotalNumberOfRuns;
++  BoleroLastEdges = TPC.GetTotalPCCoverage();
 +  NotifyBoleroObserver(kBoleroInited);
    if (!Options.FocusFunction.empty()) {
      Printf("INFO: %zd/%zd inputs touch the focus function\n",
             Corpus.NumInputsThatTouchFocusFunction(), Corpus.size());
-@@ -898,6 +948,7 @@ void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
+@@ -877,6 +958,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
+       break;
+     if (TimedOut())
+       break;
++    if (BoleroPlateaued()) {
++      BoleroStoppedOnPlateau = true;
++      Printf("INFO: bolero: edge coverage last grew at execution %zd of %zd "
++             "after the seed corpus; stopping on a plateau "
++             "(-plateau_doublings=%d)\n",
++             BoleroLastEdgeRun - BoleroInitedRun,
++             TotalNumberOfRuns - BoleroInitedRun, Options.PlateauDoublings);
++      break;
++    }
+ 
+     // Update TmpMaxMutationLen
+     if (Options.LenControl) {
+@@ -898,6 +988,7 @@ void Fuzzer::Loop(std::vector<SizedFile>
    }
  
    PrintStats("DONE  ", "\n");
@@ -139,7 +230,7 @@ diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    MD.PrintRecommendedDictionary();
  }
  
-@@ -922,6 +973,13 @@ void Fuzzer::MinimizeCrashLoop(const Unit &U) {
+@@ -922,6 +1013,13 @@ void Fuzzer::MinimizeCrashLoop(const Uni
  
  extern "C" {
  
@@ -153,3 +244,16 @@ diff -ruN libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  ATTRIBUTE_INTERFACE size_t
  LLVMFuzzerMutate(uint8_t *Data, size_t Size, size_t MaxSize) {
    assert(fuzzer::F);
+diff -ruNp libfuzzer/FuzzerOptions.h b/libfuzzer/FuzzerOptions.h
+--- libfuzzer/FuzzerOptions.h
++++ b/libfuzzer/FuzzerOptions.h
+@@ -28,6 +28,9 @@ struct FuzzingOptions {
+   bool IgnoreOOMs = true;
+   bool IgnoreCrashes = false;
+   int MaxTotalTimeSec = 0;
++  // bolero: see -plateau_doublings and -plateau_min_runs.
++  int PlateauDoublings = 0;
++  size_t PlateauMinRuns = 16384;
+   int RssLimitMb = 0;
+   int MallocLimitMb = 0;
+   bool DoCrossOver = true;
