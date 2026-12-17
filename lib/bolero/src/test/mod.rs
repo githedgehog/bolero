@@ -30,8 +30,9 @@ pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
 /// limit. The order is random, so successive runs work through a corpus
 /// larger than the budget.
 ///
-/// `all` replays every file, untimed and on top of the test's own iterations:
-/// for a coverage run, where the corpus is the point.
+/// `all` replays every file, untimed and on top of the test's own iterations
+/// and time, which start once the replay is done: for a coverage run, where the
+/// corpus is the point.
 pub const CORPUS_REPLAY_ENV: &str = "BOLERO_CORPUS_REPLAY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,8 +550,13 @@ impl TestEngine {
         ctx.shrink_enabled = shrink_enabled;
         let _ctx_guard = bolero_engine::test_context::enter(ctx);
 
+        // Untimed inputs come on top of the test's budget, so the time they take
+        // does not count against the limit the generated inputs run to.
+        let mut untimed_spent = Duration::ZERO;
+
         for (iteration, input) in tests.enumerate() {
-            match time_check(input.timing, start_time.elapsed(), test_time) {
+            let elapsed = start_time.elapsed().saturating_sub(untimed_spent);
+            match time_check(input.timing, elapsed, test_time) {
                 TimeCheck::Run => {}
                 TimeCheck::Skip => continue,
                 TimeCheck::Stop => {
@@ -580,7 +586,13 @@ impl TestEngine {
                 ctx.run_phase = bolero_engine::RunPhase::Normal;
             });
 
-            match testfn(&mut state, &input.data) {
+            let input_start = std::time::Instant::now();
+            let result = testfn(&mut state, &input.data);
+            if input.timing == Timing::Untimed {
+                untimed_spent += input_start.elapsed();
+            }
+
+            match result {
                 Ok(is_valid) => {
                     report.on_result(is_valid);
                 }
