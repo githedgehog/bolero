@@ -21,12 +21,14 @@ pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
 
 /// How much of [`CORPUS_DIRS_ENV`] to replay: `sample` (the default) or `all`.
 ///
-/// `sample` spends the test's own budget on them. Each replayed file counts as
-/// one of the test's iterations, so a test asking for 64 runs that many inputs
-/// whatever the corpus holds, the corpus first and generated inputs for the
-/// rest, and the time limit covers them as it covers generated inputs. The
-/// order is random, so successive runs work through a corpus larger than the
-/// budget.
+/// `sample` spends at most half of the test's own budget on them, so a run
+/// costs what it did and generated inputs keep the other half: a test that
+/// asserts something about its generator's distribution still has a sample
+/// to assert it on. Each replayed file counts as one of the test's iterations,
+/// so a test asking for 64 runs 64 inputs, up to 32 of them from the corpus.
+/// A test limited by time instead replays only during the first half of its
+/// limit. The order is random, so successive runs work through a corpus
+/// larger than the budget.
 ///
 /// `all` replays every file, untimed and on top of the test's own iterations:
 /// for a coverage run, where the corpus is the point.
@@ -68,8 +70,8 @@ pub struct TestEngine {
 struct NamedTest {
     name: String,
     data: input::Test,
-    /// Run whatever the test time limit says; see [`CORPUS_REPLAY_ENV`].
-    untimed: bool,
+    /// How the test time limit applies; see [`CORPUS_REPLAY_ENV`].
+    timing: Timing,
 }
 
 impl fmt::Display for NamedTest {
@@ -88,7 +90,7 @@ impl From<input::RngTest> for NamedTest {
         Self {
             name: String::new(),
             data: input::Test::Rng(value),
-            untimed: false,
+            timing: Timing::Limited,
         }
     }
 }
@@ -110,7 +112,7 @@ fn dir_tests(dir: Option<PathBuf>) -> impl Iterator<Item = NamedTest> {
                 .map(move |path| NamedTest {
                     name: format!("{}", path.display()),
                     data: input::Test::File(input::FileTest { path }),
-                    untimed: false,
+                    timing: Timing::Limited,
                 })
         })
 }
@@ -124,9 +126,41 @@ fn listed_dir_tests(dirs: Option<std::ffi::OsString>) -> impl Iterator<Item = Na
         .flat_map(|dir| dir_tests(Some(dir)))
 }
 
-/// Applies `mode` to the listed corpus: `Sample` shuffles it and spends the
-/// iteration budget on it first, `All` keeps every file and marks it untimed.
-/// Returns the inputs to replay and the iterations left for generated inputs.
+/// How the test time limit applies to one input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    /// Runs until the limit.
+    Limited,
+    /// Runs only in the first half of the limit, leaving the rest to
+    /// generated inputs.
+    FirstHalf,
+    /// Runs whatever the limit says.
+    Untimed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TimeCheck {
+    Run,
+    Skip,
+    Stop,
+}
+
+fn time_check(timing: Timing, elapsed: Duration, limit: Option<Duration>) -> TimeCheck {
+    let Some(limit) = limit else {
+        return TimeCheck::Run;
+    };
+    match timing {
+        Timing::Untimed => TimeCheck::Run,
+        _ if elapsed > limit => TimeCheck::Stop,
+        Timing::FirstHalf if elapsed > limit / 2 => TimeCheck::Skip,
+        Timing::Limited | Timing::FirstHalf => TimeCheck::Run,
+    }
+}
+
+/// Applies `mode` to the listed corpus: `Sample` shuffles it and keeps at
+/// most half the iteration budget and half the time for it, `All` keeps every
+/// file and lifts the time limit from it. Returns the inputs to replay and the
+/// iterations left for generated inputs.
 fn budget_listed_tests(
     mut tests: Vec<NamedTest>,
     iterations: usize,
@@ -141,14 +175,17 @@ fn budget_listed_tests(
     match mode {
         CorpusReplay::All => {
             for test in &mut tests {
-                test.untimed = true;
+                test.timing = Timing::Untimed;
             }
             (tests, iterations)
         }
         CorpusReplay::Sample => {
             let mut rng = StdRng::try_from_rng(&mut SysRng).expect("failed to seed from the OS");
             tests.shuffle(&mut rng);
-            tests.truncate(iterations);
+            tests.truncate(iterations / 2);
+            for test in &mut tests {
+                test.timing = Timing::FirstHalf;
+            }
             let remaining = iterations - tests.len();
             (tests, remaining)
         }
@@ -526,12 +563,16 @@ impl TestEngine {
         let _ctx_guard = bolero_engine::test_context::enter(ctx);
 
         for (iteration, input) in tests.enumerate() {
-            if let Some(test_time) = test_time.filter(|_| !input.untimed) {
-                if start_time.elapsed() > test_time {
-                    outcome.on_exit(outcome::ExitReason::MaxDurationExceeded {
-                        limit: test_time,
-                        default: self.rng_cfg.test_time.is_none(),
-                    });
+            match time_check(input.timing, start_time.elapsed(), test_time) {
+                TimeCheck::Run => {}
+                TimeCheck::Skip => continue,
+                TimeCheck::Stop => {
+                    if let Some(limit) = test_time {
+                        outcome.on_exit(outcome::ExitReason::MaxDurationExceeded {
+                            limit,
+                            default: self.rng_cfg.test_time.is_none(),
+                        });
+                    }
                     break;
                 }
             }
@@ -727,7 +768,7 @@ mod corpus_dirs_tests {
                 data: input::Test::File(input::FileTest {
                     path: PathBuf::from(i.to_string()),
                 }),
-                untimed: false,
+                timing: Timing::Limited,
             })
             .collect()
     }
@@ -739,11 +780,11 @@ mod corpus_dirs_tests {
     }
 
     #[test]
-    fn a_sample_spends_the_iteration_budget_on_the_corpus_first() {
+    fn a_sample_spends_at_most_half_the_iteration_budget_on_the_corpus() {
         let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::Sample);
-        assert_eq!(replayed.len(), 16);
-        assert_eq!(generated, 0);
-        assert!(replayed.iter().all(|t| !t.untimed));
+        assert_eq!(replayed.len(), 8);
+        assert_eq!(generated, 8);
+        assert!(replayed.iter().all(|t| t.timing == Timing::FirstHalf));
         let names = sorted_names(&replayed);
         assert!(names.windows(2).all(|w| w[0] != w[1]), "no input twice");
         assert!(names.iter().all(|&n| n < 100));
@@ -754,6 +795,13 @@ mod corpus_dirs_tests {
         let (replayed, generated) = budget_listed_tests(files(5), 16, CorpusReplay::Sample);
         assert_eq!(sorted_names(&replayed), [0, 1, 2, 3, 4]);
         assert_eq!(generated, 11);
+
+        let (replayed, generated) = budget_listed_tests(files(5), 1, CorpusReplay::Sample);
+        assert!(
+            replayed.is_empty(),
+            "a budget of one leaves nothing to replay"
+        );
+        assert_eq!(generated, 1);
 
         let (replayed, generated) = budget_listed_tests(files(5), usize::MAX, CorpusReplay::Sample);
         assert_eq!(replayed.len(), 5);
@@ -778,8 +826,24 @@ mod corpus_dirs_tests {
     fn all_replays_every_file_untimed_and_keeps_the_budget() {
         let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::All);
         assert_eq!(sorted_names(&replayed), (0..100).collect::<Vec<_>>());
-        assert!(replayed.iter().all(|t| t.untimed));
+        assert!(replayed.iter().all(|t| t.timing == Timing::Untimed));
         assert_eq!(generated, 16);
+    }
+
+    #[test]
+    fn replay_gets_the_first_half_of_the_time_and_generated_inputs_the_rest() {
+        let limit = Some(Duration::from_secs(10));
+        let at = Duration::from_secs;
+        assert_eq!(time_check(Timing::FirstHalf, at(4), limit), TimeCheck::Run);
+        assert_eq!(time_check(Timing::FirstHalf, at(6), limit), TimeCheck::Skip);
+        assert_eq!(time_check(Timing::Limited, at(6), limit), TimeCheck::Run);
+        assert_eq!(
+            time_check(Timing::FirstHalf, at(11), limit),
+            TimeCheck::Stop
+        );
+        assert_eq!(time_check(Timing::Limited, at(11), limit), TimeCheck::Stop);
+        assert_eq!(time_check(Timing::Untimed, at(11), limit), TimeCheck::Run);
+        assert_eq!(time_check(Timing::FirstHalf, at(11), None), TimeCheck::Run);
     }
 
     #[test]
