@@ -31,6 +31,11 @@ impl PropertyDir {
         Self(root.join(slug(binary)).join(slug(test)))
     }
 
+    /// The directory at `path`, as found under a campaign root.
+    pub fn at(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     /// The property's key in a calibration index: `<slug(binary)>/<slug(test)>`.
     pub fn key(binary: &str, test: &str) -> String {
         format!("{}/{}", slug(binary), slug(test))

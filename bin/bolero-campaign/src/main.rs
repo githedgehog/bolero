@@ -24,6 +24,8 @@
 //! - `wrap -- <command>...`: run one property's fuzzing command, as a test
 //!   runner's wrapper (nextest's `run-wrapper`), and leave its records in its
 //!   directory.
+//! - `stats <root> [--top N]`: a row per property from bolero's reports, in
+//!   `stats.tsv` and `stats.jsonl`, and a summary.
 
 mod budget;
 mod config;
@@ -31,11 +33,13 @@ mod engine;
 mod layout;
 mod process;
 mod runner;
+mod stats;
 mod wrap;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]";
+const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]
+       bolero-campaign stats <campaign root> [--top N]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
             Some("--") if args.len() > 2 => wrap::main(&args[2..]),
             _ => Err(anyhow::anyhow!("{USAGE}")),
         },
+        Some("stats") => stats::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {

@@ -1,0 +1,782 @@
+//! `stats <root> [--top N]`: a row per property of a campaign, from bolero's
+//! reports, in `stats.tsv` and `stats.jsonl`, and a summary on stdout.
+//!
+//! The report carries the coverage verdict, judged by the rule that stops a
+//! run on a plateau, so nothing here judges coverage again.  A report that is
+//! not final is from a run that did not end (it crashed, timed out or ran out
+//! of memory): its counters are used, its verdict is not.  A property with no
+//! report at all (an engine that writes none, or a VM guest that could not)
+//! gets a row with only the wrapper's records.
+//!
+//! `stats.jsonl` is read back by later campaigns as their calibration, so its
+//! keys and their order stay as they are.
+
+use crate::layout::PropertyDir;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::{
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Flag properties below this execution rate as slow.
+const SLOW_EXEC_PER_SEC: f64 = 10.0;
+/// Flag generators with a valid input percentage below this threshold.
+const LOW_VALID_PCT: f64 = 50.0;
+/// Flag a single late increase that accounts for most of the edge gain.
+/// Background threads can cause this pattern by updating shared counters.
+const LATE_JUMP_WINDOW: f64 = 0.05;
+const LATE_JUMP_SHARE: f64 = 0.5;
+
+/// The part of bolero's report (schema 2 or 3) read here.
+#[derive(Debug, Deserialize)]
+struct Report {
+    /// Schema 3; a schema 2 report is always final.
+    #[serde(default = "yes", rename = "final")]
+    is_final: bool,
+    /// Schema 3: the run was still replaying its seed corpus.
+    #[serde(default)]
+    seeding: bool,
+    verdict: String,
+    plateau_doublings: u64,
+    plateau_min_runs: u64,
+    stopped_on_plateau: bool,
+    fuzz_runs: u64,
+    quiet_doublings: Option<f64>,
+    last_edge_gain: Option<Gain>,
+    generated: u64,
+    valid: u64,
+    slowest_input_secs: Option<u64>,
+    start: Snapshot,
+    end: Snapshot,
+    trajectory: Trajectory,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct Gain {
+    runs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Snapshot {
+    runs: u64,
+    elapsed_micros: u64,
+    edges: Option<u64>,
+    features: Option<u64>,
+    corpus_units: Option<u64>,
+    peak_rss_mb: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Trajectory {
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<u64>>>,
+}
+
+/// Where a row's counters came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The final report.
+    Report,
+    /// The last report of a run that did not end.
+    Checkpoint,
+    /// No report.
+    None,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Checkpoint => "checkpoint",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Counters {
+    verdict: Option<String>,
+    quiet_doublings: Option<f64>,
+    stopped_on_plateau: bool,
+    execs: Option<u64>,
+    fuzz_execs: Option<u64>,
+    exec_per_sec: Option<f64>,
+    seconds: Option<f64>,
+    edges_start: Option<u64>,
+    edges_end: Option<u64>,
+    edge_gain: Option<i64>,
+    last_edge_exec: Option<u64>,
+    late_jump: u64,
+    features_start: Option<u64>,
+    features_end: Option<u64>,
+    valid_pct: Option<f64>,
+    corpus: Option<u64>,
+    slowest_unit_s: Option<u64>,
+    peak_rss_mb: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    binary: String,
+    test: String,
+    budget_s: Option<f64>,
+    budget_reason: Option<String>,
+    merged_from: Option<f64>,
+    merged_to: Option<f64>,
+    merge_s: Option<f64>,
+    artifacts: u64,
+    source: Source,
+    counters: Counters,
+    classes: Vec<&'static str>,
+}
+
+/// Rounds as JavaScript's `Math.round(v * 10 ** places) / 10 ** places`.
+fn round(v: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (v * scale + 0.5).floor() / scale
+}
+
+/// The largest single edge increase in the final window of `runs`.
+fn late_jump(curve: &[(u64, u64)], runs: u64) -> u64 {
+    let from = (1.0 - LATE_JUMP_WINDOW) * runs as f64;
+    curve
+        .windows(2)
+        .filter(|w| w[1].0 as f64 >= from)
+        .map(|w| w[1].1.saturating_sub(w[0].1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The counters from a report, whether it is final, and the corpus size when
+/// fuzzing started.
+fn from_report(r: &Report) -> (Counters, Source, Option<u64>) {
+    let column = |name: &str| r.trajectory.columns.iter().position(|c| c == name);
+    let curve: Vec<(u64, u64)> = match (column("runs"), column("edges")) {
+        (Some(runs), Some(edges)) => r
+            .trajectory
+            .rows
+            .iter()
+            .filter_map(|p| Some((p.get(runs).copied()??, p.get(edges).copied()??)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let seconds = r.end.elapsed_micros as f64 / 1e6;
+    let exec_per_sec = (seconds > 0.0).then(|| round(r.end.runs as f64 / seconds, 1));
+    let valid_pct =
+        (r.generated > 0).then(|| round(100.0 * r.valid as f64 / r.generated as f64, 1));
+    // A run killed while it replayed its seed corpus never started fuzzing:
+    // its report starts where it ended.
+    if r.seeding {
+        let counters = Counters {
+            execs: Some(r.end.runs),
+            fuzz_execs: Some(0),
+            exec_per_sec,
+            seconds: Some(round(seconds, 1)),
+            edges_end: r.end.edges,
+            features_end: r.end.features,
+            valid_pct,
+            corpus: r.end.corpus_units,
+            slowest_unit_s: r.slowest_input_secs,
+            peak_rss_mb: r.end.peak_rss_mb,
+            ..Counters::default()
+        };
+        return (counters, Source::Checkpoint, None);
+    }
+    let counters = Counters {
+        verdict: r.is_final.then(|| r.verdict.clone()),
+        quiet_doublings: r.quiet_doublings.map(|d| round(d, 2)),
+        stopped_on_plateau: r.stopped_on_plateau,
+        execs: Some(r.end.runs),
+        fuzz_execs: Some(r.fuzz_runs),
+        // libFuzzer's own rate divides by whole seconds; this does not.
+        exec_per_sec,
+        seconds: Some(round(seconds, 1)),
+        edges_start: r.start.edges,
+        edges_end: r.end.edges,
+        edge_gain: match (r.start.edges, r.end.edges) {
+            (Some(s), Some(e)) => Some(e as i64 - s as i64),
+            _ => None,
+        },
+        last_edge_exec: r.last_edge_gain.as_ref().map(|g| g.runs),
+        late_jump: late_jump(&curve, r.end.runs),
+        features_start: r.start.features,
+        features_end: r.end.features,
+        valid_pct,
+        corpus: r.end.corpus_units,
+        slowest_unit_s: r.slowest_input_secs,
+        peak_rss_mb: r.end.peak_rss_mb,
+    };
+    let source = if r.is_final {
+        Source::Report
+    } else {
+        Source::Checkpoint
+    };
+    (counters, source, r.start.corpus_units)
+}
+
+/// The classes a row falls in; `seed_corpus` is the corpus size at the start.
+fn classify(row: &Row, seed_corpus: Option<u64>) -> Vec<&'static str> {
+    let c = &row.counters;
+    let mut classes = Vec::new();
+    if row.artifacts > 0 {
+        classes.push("finding");
+    }
+    if row.source == Source::None {
+        classes.push("no-report");
+    }
+    if row.source == Source::Checkpoint {
+        classes.push("unfinished");
+    }
+    // The time limit runs from the start of seed replay, so a large corpus of
+    // slow inputs can leave none of the budget for fuzzing.
+    if c.fuzz_execs == Some(0) {
+        classes.push("replay-only");
+    }
+    if c.exec_per_sec.is_some_and(|r| r < SLOW_EXEC_PER_SEC) {
+        classes.push("slow");
+    }
+    if c.valid_pct.is_some_and(|v| v < LOW_VALID_PCT) {
+        classes.push("low-valid");
+    }
+    // No edge gained from an empty start suggests the property ignores its
+    // input.  A restored corpus may already cover every reachable edge, and an
+    // empty corpus still holds libFuzzer's one empty input.
+    if c.edge_gain == Some(0) && seed_corpus.is_some_and(|n| n <= 1) {
+        classes.push("flat");
+    }
+    if let Some(gain) = c.edge_gain.filter(|&g| g > 0) {
+        if c.late_jump as f64 > LATE_JUMP_SHARE * gain as f64 {
+            classes.push("late-jump");
+        }
+    }
+    classes
+}
+
+fn read_or_empty(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// A tab-separated record the wrapper wrote; empty if it wrote none.
+fn fields(path: &Path) -> Result<Vec<String>> {
+    let text = read_or_empty(path)?;
+    let text = text.trim_end();
+    Ok(if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\t').map(str::to_string).collect()
+    })
+}
+
+fn number(v: Option<&String>) -> Option<f64> {
+    v.filter(|v| !v.is_empty()).and_then(|v| v.parse().ok())
+}
+
+/// Files directly in `dir`, but for those whose names start with `skip`.
+fn count_files(dir: &Path, skip: Option<&str>) -> Result<u64> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        r => r.with_context(|| format!("reading {}", dir.display()))?,
+    };
+    let mut n = 0;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && !skip.is_some_and(|p| entry.file_name().to_string_lossy().starts_with(p))
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+/// The rows, and the plateau rule the reports were judged by.
+fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
+    let mut rows = Vec::new();
+    let mut rule = None;
+    for bin in subdirs(root)? {
+        for dir in subdirs(&bin)? {
+            let property = PropertyDir::at(dir.clone());
+            let text = read_or_empty(&property.report())?;
+            let report: Option<Report> = if text.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str(&text)
+                        .with_context(|| format!("reading {}", property.report().display()))?,
+                )
+            };
+            // libFuzzer counts an input that took too long as an artifact;
+            // it is not a finding.
+            let artifacts = count_files(&property.artifacts(), Some("slow-unit-"))?;
+            let (counters, source, seed_corpus) = match &report {
+                Some(r) => from_report(r),
+                // Without a report, only a property that left inputs behind
+                // was fuzzed at all.
+                None if artifacts > 0 || count_files(&property.corpus(), None)? > 0 => {
+                    (Counters::default(), Source::None, None)
+                }
+                None => continue,
+            };
+            if rule.is_none() {
+                if let Some(r) = &report {
+                    rule = Some(format!(
+                        "{} quiet doublings after {} executions",
+                        r.plateau_doublings, r.plateau_min_runs
+                    ));
+                }
+            }
+            let name = |p: &Path| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            // The wrapper writes `<binary>\t<test>`, `<seconds>\t<reason>` and
+            // `<before>\t<after>\t<seconds>`.
+            let id = fields(&property.id())?;
+            let budget = fields(&property.budget())?;
+            let minimized = fields(&property.minimized())?;
+            let mut row = Row {
+                binary: id
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| name(&bin)),
+                test: id
+                    .get(1)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| name(&dir)),
+                budget_s: number(budget.first()),
+                budget_reason: budget.get(1).cloned(),
+                merged_from: number(minimized.first()),
+                merged_to: number(minimized.get(1)),
+                merge_s: number(minimized.get(2)),
+                artifacts,
+                source,
+                counters,
+                classes: Vec::new(),
+            };
+            row.classes = classify(&row, seed_corpus);
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|a, b| a.binary.cmp(&b.binary).then_with(|| a.test.cmp(&b.test)));
+    Ok((rows, rule))
+}
+
+/// A value as a TSV cell or a JSON value.
+enum Cell<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(&'a str),
+    List(&'a [&'static str]),
+}
+
+impl Cell<'_> {
+    fn tsv(&self) -> String {
+        match self {
+            Self::Null => String::new(),
+            Self::Bool(b) => b.to_string(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => js_number(*f),
+            Self::Str(s) => s.to_string(),
+            Self::List(l) => l.join(","),
+        }
+    }
+
+    fn json(&self) -> String {
+        match self {
+            Self::Null => "null".into(),
+            Self::Str(s) => serde_json::to_string(s).expect("a string serializes"),
+            Self::List(l) => serde_json::to_string(l).expect("strings serialize"),
+            other => other.tsv(),
+        }
+    }
+}
+
+/// A number as JavaScript prints it: whole numbers without a fraction.
+fn js_number(f: f64) -> String {
+    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
+        format!("{}", f as i64)
+    } else {
+        format!("{f}")
+    }
+}
+
+impl Row {
+    /// The keys of `stats.jsonl`, in its order.
+    const JSON_KEYS: [&'static str; 28] = [
+        "binary",
+        "test",
+        "budget_s",
+        "budget_reason",
+        "merged_from",
+        "merged_to",
+        "merge_s",
+        "artifacts",
+        "source",
+        "verdict",
+        "quiet_doublings",
+        "stopped_on_plateau",
+        "execs",
+        "fuzz_execs",
+        "exec_per_sec",
+        "seconds",
+        "edges_start",
+        "edges_end",
+        "edge_gain",
+        "last_edge_exec",
+        "late_jump",
+        "features_start",
+        "features_end",
+        "valid_pct",
+        "corpus",
+        "slowest_unit_s",
+        "peak_rss_mb",
+        "classes",
+    ];
+
+    /// The columns of `stats.tsv`, in its order.
+    const COLUMNS: [&'static str; 28] = [
+        "binary",
+        "test",
+        "source",
+        "verdict",
+        "classes",
+        "quiet_doublings",
+        "stopped_on_plateau",
+        "budget_s",
+        "budget_reason",
+        "execs",
+        "fuzz_execs",
+        "exec_per_sec",
+        "seconds",
+        "edges_start",
+        "edges_end",
+        "edge_gain",
+        "last_edge_exec",
+        "late_jump",
+        "features_start",
+        "features_end",
+        "valid_pct",
+        "corpus",
+        "merged_from",
+        "merged_to",
+        "merge_s",
+        "slowest_unit_s",
+        "peak_rss_mb",
+        "artifacts",
+    ];
+
+    fn get(&self, key: &str) -> Cell<'_> {
+        let c = &self.counters;
+        let int = |v: Option<u64>| v.map_or(Cell::Null, |v| Cell::Int(v as i64));
+        let float = |v: Option<f64>| v.map_or(Cell::Null, Cell::Float);
+        match key {
+            "binary" => Cell::Str(&self.binary),
+            "test" => Cell::Str(&self.test),
+            "budget_s" => float(self.budget_s),
+            "budget_reason" => self.budget_reason.as_deref().map_or(Cell::Null, Cell::Str),
+            "merged_from" => float(self.merged_from),
+            "merged_to" => float(self.merged_to),
+            "merge_s" => float(self.merge_s),
+            "artifacts" => Cell::Int(self.artifacts as i64),
+            "source" => Cell::Str(self.source.as_str()),
+            "verdict" => c.verdict.as_deref().map_or(Cell::Null, Cell::Str),
+            "quiet_doublings" => float(c.quiet_doublings),
+            "stopped_on_plateau" => Cell::Bool(c.stopped_on_plateau),
+            "execs" => int(c.execs),
+            "fuzz_execs" => int(c.fuzz_execs),
+            "exec_per_sec" => float(c.exec_per_sec),
+            "seconds" => float(c.seconds),
+            "edges_start" => int(c.edges_start),
+            "edges_end" => int(c.edges_end),
+            "edge_gain" => c.edge_gain.map_or(Cell::Null, Cell::Int),
+            "last_edge_exec" => int(c.last_edge_exec),
+            "late_jump" => Cell::Int(c.late_jump as i64),
+            "features_start" => int(c.features_start),
+            "features_end" => int(c.features_end),
+            "valid_pct" => float(c.valid_pct),
+            "corpus" => int(c.corpus),
+            "slowest_unit_s" => int(c.slowest_unit_s),
+            "peak_rss_mb" => int(c.peak_rss_mb),
+            "classes" => Cell::List(&self.classes),
+            other => unreachable!("no column {other}"),
+        }
+    }
+
+    fn json(&self) -> String {
+        let fields: Vec<_> = Self::JSON_KEYS
+            .iter()
+            .map(|k| format!("\"{k}\":{}", self.get(k).json()))
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn tsv(&self) -> String {
+        Self::COLUMNS
+            .iter()
+            .map(|k| self.get(k).tsv())
+            .collect::<Vec<_>>()
+            .join("\t")
+    }
+}
+
+/// `list` sorted by `key`, stably, so that ties keep the rows' order.
+fn by(mut list: Vec<&Row>, key: fn(&Row) -> f64, descending: bool) -> Vec<&Row> {
+    list.sort_by(|a, b| {
+        let o = key(a).total_cmp(&key(b));
+        if descending {
+            o.reverse()
+        } else {
+            o
+        }
+    });
+    list
+}
+
+fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
+    let mut out = String::new();
+    let count = |c: &str| {
+        rows.iter()
+            .filter(|r| r.classes.contains(&c))
+            .collect::<Vec<_>>()
+    };
+    let verdict = |v: &str| {
+        rows.iter()
+            .filter(|r| r.counters.verdict.as_deref() == Some(v))
+            .collect::<Vec<_>>()
+    };
+    let _ = writeln!(out, "{} properties fuzzed", rows.len());
+    let _ = writeln!(out, "  edge coverage ({}):", rule.unwrap_or("no reports"));
+    for v in ["plateaued", "inconclusive", "discovering"] {
+        let _ = writeln!(out, "    {v:<13} {}", verdict(v).len());
+    }
+    let stopped = rows
+        .iter()
+        .filter(|r| r.counters.stopped_on_plateau)
+        .count();
+    let _ = writeln!(out, "    stopped early on a plateau: {stopped}");
+    for c in [
+        "finding",
+        "no-report",
+        "unfinished",
+        "replay-only",
+        "slow",
+        "low-valid",
+        "flat",
+        "late-jump",
+    ] {
+        let _ = writeln!(out, "  {c:<11} {}", count(c).len());
+    }
+    let merged: Vec<_> = rows.iter().filter(|r| r.merged_from.is_some()).collect();
+    if !merged.is_empty() {
+        let sum =
+            |f: fn(&Row) -> Option<f64>| merged.iter().map(|r| f(r).unwrap_or(0.0)).sum::<f64>();
+        let _ = writeln!(
+            out,
+            "  merged      {}: {} inputs to {} in {} s",
+            merged.len(),
+            js_number(sum(|r| r.merged_from)),
+            js_number(sum(|r| r.merged_to)),
+            js_number(sum(|r| r.merge_s)),
+        );
+    }
+    let n = |v: Cell| {
+        format!(
+            "{:>9}",
+            match v.tsv() {
+                s if s.is_empty() => "-".to_string(),
+                s => s,
+            }
+        )
+    };
+    let mut section = |title: &str, list: Vec<&Row>, show: &dyn Fn(&Row) -> String| {
+        if list.is_empty() {
+            return;
+        }
+        let more = if list.len() > top {
+            format!(", top {top}")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "\n{title} ({}{more}):", list.len());
+        for r in list.iter().take(top) {
+            let _ = writeln!(out, "  {}  {} {}", show(r), r.binary, r.test);
+        }
+    };
+    let rate = |r: &Row| r.counters.exec_per_sec.unwrap_or(0.0);
+    section(
+        "discovering: edges grew within the last doubling, by executions/s",
+        by(verdict("discovering"), rate, true),
+        &|r| {
+            format!(
+                "{}/s gain {}",
+                n(r.get("exec_per_sec")),
+                n(r.get("edge_gain"))
+            )
+        },
+    );
+    section(
+        "unfinished: the run did not end normally; counters from its last report",
+        count("unfinished"),
+        &|r| {
+            format!(
+                "execs {} findings {}",
+                n(r.get("execs")),
+                n(r.get("artifacts"))
+            )
+        },
+    );
+    section(
+        "no-report: no report at all; see the property's logs",
+        count("no-report"),
+        &|r| format!("corpus dir, findings {}", n(r.get("artifacts"))),
+    );
+    section(
+        "replay-only: seed replay took the whole budget, by seconds",
+        by(
+            count("replay-only"),
+            |r| r.counters.seconds.unwrap_or(0.0),
+            true,
+        ),
+        &|r| format!("{} s corpus {}", n(r.get("seconds")), n(r.get("corpus"))),
+    );
+    section(
+        "late-jump: most growth in one late step, likely another thread",
+        by(count("late-jump"), |r| r.counters.late_jump as f64, true),
+        &|r| {
+            format!(
+                "jump {} of {}",
+                n(r.get("late_jump")),
+                n(r.get("edge_gain"))
+            )
+        },
+    );
+    section(
+        "slow: too few executions for a budget to mean much",
+        by(count("slow"), rate, false),
+        &|r| format!("{}/s execs {}", n(r.get("exec_per_sec")), n(r.get("execs"))),
+    );
+    section(
+        "low-valid: the generator rejects most inputs",
+        by(
+            count("low-valid"),
+            |r| r.counters.valid_pct.unwrap_or(0.0),
+            false,
+        ),
+        &|r| format!("{}% valid", n(r.get("valid_pct"))),
+    );
+    section(
+        "peak RSS",
+        by(
+            rows.iter().collect(),
+            |r| r.counters.peak_rss_mb.unwrap_or(0) as f64,
+            true,
+        ),
+        &|r| format!("{} MiB", n(r.get("peak_rss_mb"))),
+    );
+    out.trim_end().to_string()
+}
+
+pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
+    const USAGE: &str = "usage: bolero-campaign stats <campaign root> [--top N]";
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_string).context(USAGE))
+        .collect::<Result<_>>()?;
+    let mut root = None;
+    let mut top = 15;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--top" => {
+                top = it.next().and_then(|n| n.parse().ok()).context(USAGE)?;
+            }
+            a if a.starts_with("--") || root.is_some() => bail!("{USAGE}"),
+            a => root = Some(PathBuf::from(a)),
+        }
+    }
+    let root = root.context(USAGE)?;
+    let (rows, rule) = collect(&root)?;
+    if rows.is_empty() {
+        eprintln!(
+            "bolero-campaign: no fuzzed properties under {}",
+            root.display()
+        );
+        return Ok(1);
+    }
+    let mut tsv = Row::COLUMNS.join("\t") + "\n";
+    let mut jsonl = String::new();
+    for r in &rows {
+        tsv += &(r.tsv() + "\n");
+        jsonl += &(r.json() + "\n");
+    }
+    let (tsv_path, jsonl_path) = (root.join("stats.tsv"), root.join("stats.jsonl"));
+    fs::write(&tsv_path, tsv)?;
+    fs::write(&jsonl_path, jsonl)?;
+    println!("{}", summary(&rows, top, rule.as_deref()));
+    println!(
+        "\nwrote {} and {}",
+        tsv_path.display(),
+        jsonl_path.display()
+    );
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_and_numbers_are_javascripts() {
+        assert_eq!(round(2.25, 1), 2.3);
+        assert_eq!(round(1.005, 2), 1.0);
+        assert_eq!(js_number(12.0), "12");
+        assert_eq!(js_number(12.5), "12.5");
+        assert_eq!(js_number(0.1 + 0.2), "0.30000000000000004");
+    }
+
+    #[test]
+    fn only_named_files_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["crash-1", "slow-unit-2", "leak-3"] {
+            fs::write(dir.path().join(f), "").unwrap();
+        }
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(count_files(dir.path(), None).unwrap(), 3);
+        assert_eq!(count_files(dir.path(), Some("slow-unit-")).unwrap(), 2);
+        assert_eq!(count_files(&dir.path().join("missing"), None).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_late_jump_is_the_largest_step_in_the_last_twentieth() {
+        let curve = [(0, 10), (100, 20), (960, 25), (990, 40), (1000, 41)];
+        assert_eq!(late_jump(&curve, 1000), 15);
+        assert_eq!(late_jump(&curve[..2], 1000), 0);
+    }
+}
