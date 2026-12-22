@@ -25,14 +25,25 @@
 //!   runner's wrapper (nextest's `run-wrapper`), and leave its records in its
 //!   directory.
 //! - `stats <root> [--top N]`: a row per property from bolero's reports, in
-//!   `stats.tsv` and `stats.jsonl`, and a summary.
+//!   `stats.tsv` and `stats.jsonl`, a summary, and the inputs that failed.
+//!   Drops the records of properties that ran but kept nothing first.
+//! - `list <root> [--runner nextest] -- <command>...`: run the runner's list
+//!   command and keep the properties it names in `<root>/.tests`.
+//! - `prune <root>`: after a campaign, drop the directories of properties
+//!   `.tests` no longer names.
+//! - `replay -- <command>...`: run a property's test, as a test runner's
+//!   wrapper, with the corpus a campaign kept for it (from
+//!   `BOLERO_CAMPAIGN_REPLAY_ROOT`) as extra inputs.
 
 mod budget;
 mod config;
 mod engine;
 mod layout;
+mod list;
 mod process;
+mod prune;
 mod record;
+mod replay;
 mod runner;
 mod stats;
 mod wrap;
@@ -40,7 +51,10 @@ mod wrap;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]
-       bolero-campaign stats <campaign root> [--top N]";
+       bolero-campaign stats <campaign root> [--top N]
+       bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
+       bolero-campaign prune <campaign root>
+       bolero-campaign replay -- <command> [<arg>...]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -50,6 +64,12 @@ fn main() -> ExitCode {
             _ => Err(anyhow::anyhow!("{USAGE}")),
         },
         Some("stats") => stats::main(&args[1..]),
+        Some("replay") => match args.get(1).and_then(|a| a.to_str()) {
+            Some("--") if args.len() > 2 => replay::main(&args[2..]),
+            _ => Err(anyhow::anyhow!("{USAGE}")),
+        },
+        Some("list") => list::main(&args[1..]),
+        Some("prune") => prune::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {
