@@ -11,7 +11,10 @@
 //! `stats.jsonl` is read back by later campaigns as their calibration, so its
 //! keys and their order stay as they are.
 
-use crate::layout::PropertyDir;
+use crate::{
+    layout::PropertyDir,
+    record::{Merge, Record},
+};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -266,21 +269,6 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
-/// A tab-separated record the wrapper wrote; empty if it wrote none.
-fn fields(path: &Path) -> Result<Vec<String>> {
-    let text = read_or_empty(path)?;
-    let text = text.trim_end();
-    Ok(if text.is_empty() {
-        Vec::new()
-    } else {
-        text.split('\t').map(str::to_string).collect()
-    })
-}
-
-fn number(v: Option<&String>) -> Option<f64> {
-    v.filter(|v| !v.is_empty()).and_then(|v| v.parse().ok())
-}
-
 /// Files directly in `dir`, but for those whose names start with `skip`.
 fn count_files(dir: &Path, skip: Option<&str>) -> Result<u64> {
     let entries = match fs::read_dir(dir) {
@@ -352,27 +340,31 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                     .to_string_lossy()
                     .into_owned()
             };
-            // The wrapper writes `<binary>\t<test>`, `<seconds>\t<reason>` and
-            // `<before>\t<after>\t<seconds>`.
-            let id = fields(&property.id())?;
-            let budget = fields(&property.budget())?;
-            let minimized = fields(&property.minimized())?;
+            let record = Record::read(&property)?.unwrap_or_default();
+            let (merged_from, merged_to, merge_s) = match record.merge {
+                Some(Merge::Merged {
+                    before,
+                    after,
+                    seconds,
+                }) => (
+                    Some(before as f64),
+                    Some(after as f64),
+                    Some(seconds as f64),
+                ),
+                _ => (None, None, None),
+            };
             let mut row = Row {
-                binary: id
-                    .first()
+                binary: Some(record.binary)
                     .filter(|s| !s.is_empty())
-                    .cloned()
                     .unwrap_or_else(|| name(&bin)),
-                test: id
-                    .get(1)
+                test: Some(record.test)
                     .filter(|s| !s.is_empty())
-                    .cloned()
                     .unwrap_or_else(|| name(&dir)),
-                budget_s: number(budget.first()),
-                budget_reason: budget.get(1).cloned(),
-                merged_from: number(minimized.first()),
-                merged_to: number(minimized.get(1)),
-                merge_s: number(minimized.get(2)),
+                budget_s: record.budget.as_ref().map(|b| b.seconds as f64),
+                budget_reason: record.budget.map(|b| b.reason),
+                merged_from,
+                merged_to,
+                merge_s,
                 artifacts,
                 source,
                 counters,

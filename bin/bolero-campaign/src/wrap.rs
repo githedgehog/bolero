@@ -6,7 +6,8 @@
 //!
 //! 1. makes the property's directory, keeping its corpus and artifacts and
 //!    dropping the last run's records;
-//! 2. chooses the property's budget (see [`crate::budget`]);
+//! 2. chooses the property's budget (see [`crate::budget`]) and writes its
+//!    record (see [`crate::record`]), again after each step below;
 //! 3. runs the command with the engine's settings, bolero's report in the
 //!    directory, and its output copied to `stdout.log` and `stderr.log`;
 //! 4. if the property passed, merges its corpus down to the inputs that keep
@@ -19,10 +20,12 @@ use crate::{
     config::{Config, EngineKind},
     engine::{count_files, Engine, LibFuzzer},
     layout::PropertyDir,
-    process, runner,
+    process,
+    record::{self, BudgetRecord, Exit, Merge, Record},
+    runner,
 };
 use anyhow::{Context, Result};
-use std::{ffi::OsString, fs, time::Duration};
+use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
     let config = Config::from_env()?;
@@ -40,47 +43,60 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             _ => {}
         }
     }
-    fs::write(
-        dir.id(),
-        format!("{}\t{}\n", property.binary, property.test),
-    )?;
 
     let budget = Budget::choose(&config, &PropertyDir::key(&property.binary, &property.test))?;
-    fs::write(
-        dir.budget(),
-        format!("{}\t{}\n", budget.seconds, budget.reason.as_str()),
-    )?;
-
     let engine: Box<dyn Engine> = match config.engine {
         EngineKind::LibFuzzer => Box::new(LibFuzzer {
             flags: config.libfuzzer_flags.clone(),
         }),
     };
+    // Written now, so that a wrapper killed with its property still leaves
+    // the names and the budget.
+    let mut record = Record {
+        schema: record::SCHEMA,
+        binary: property.binary.clone(),
+        test: property.test.clone(),
+        runner: Some(runner.name().into()),
+        engine: Some(engine.name().into()),
+        budget: Some(BudgetRecord {
+            seconds: budget.seconds,
+            reason: budget.reason.as_str().into(),
+        }),
+        exit: None,
+        merge: None,
+    };
+    record.write(&dir)?;
+
     let mut cmd = process::command(command)?;
     runner.prepare(&mut cmd);
     cmd.envs(engine.fuzz_env(&dir, &budget)?);
     // Set for this run alone, so that the merge cannot replace the report.
     cmd.env("BOLERO_REPORT", dir.report());
     let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log())?;
+    record.exit = Some(match (status.code(), status.signal()) {
+        (Some(code), _) => Exit::Code(code),
+        (None, Some(signal)) => Exit::Signal(signal),
+        (None, None) => Exit::Code(-1),
+    });
+    record.write(&dir)?;
 
     // Only a passing property that fuzzed has a corpus worth merging.
     if status.success() && config.merge_seconds > 0 && count_files(&dir.corpus())? > 0 {
         let limit = Duration::from_secs(config.merge_seconds);
-        match engine.minimize(&dir, command, runner.as_ref(), limit) {
-            Ok(Some(m)) => fs::write(
-                dir.minimized(),
-                format!("{}\t{}\t{}\n", m.before, m.after, m.seconds),
-            )?,
-            Ok(None) => warn(&format!(
-                "could not minimize the corpus of {}; keeping it (see {})",
+        let merge = engine
+            .minimize(&dir, command, runner.as_ref(), limit)
+            .unwrap_or_else(|error| Merge::Kept {
+                reason: format!("{error:#}"),
+            });
+        if let Merge::Kept { reason } = &merge {
+            warn(&format!(
+                "could not minimize the corpus of {}; keeping it: {reason} (see {})",
                 property.test,
                 dir.merge_log().display()
-            )),
-            Err(error) => warn(&format!(
-                "could not minimize the corpus of {}; keeping it: {error:#}",
-                property.test
-            )),
+            ));
         }
+        record.merge = Some(merge);
+        record.write(&dir)?;
     }
     Ok(process::exit_code(status))
 }

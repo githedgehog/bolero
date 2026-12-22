@@ -61,18 +61,30 @@ impl PropertyDir {
         self.0.join("report.json.partial")
     }
 
-    /// `<binary>\t<test>`: the names the slugs came from.
-    pub fn id(&self) -> PathBuf {
+    /// The wrapper's record of the run; see [`crate::record`].
+    pub fn record(&self) -> PathBuf {
+        self.0.join("record.json")
+    }
+
+    /// Where the wrapper writes a record before renaming it over
+    /// [`Self::record`].
+    pub fn record_partial(&self) -> PathBuf {
+        self.0.join("record.json.partial")
+    }
+
+    /// Earlier campaigns' `<binary>\t<test>`, now in [`Self::record`].
+    pub fn legacy_id(&self) -> PathBuf {
         self.0.join("id")
     }
 
-    /// `<seconds>\t<reason>`; see [`crate::budget`].
-    pub fn budget(&self) -> PathBuf {
+    /// Earlier campaigns' `<seconds>\t<reason>`, now in [`Self::record`].
+    pub fn legacy_budget(&self) -> PathBuf {
         self.0.join("budget")
     }
 
-    /// `<inputs before>\t<inputs after>\t<seconds>` after a corpus merge.
-    pub fn minimized(&self) -> PathBuf {
+    /// Earlier campaigns' `<inputs before>\t<inputs after>\t<seconds>` after a
+    /// corpus merge, now in [`Self::record`].
+    pub fn legacy_minimized(&self) -> PathBuf {
         self.0.join("minimized")
     }
 
@@ -95,13 +107,16 @@ impl PropertyDir {
     }
 
     /// The records of the last run, removed before the next one starts.  The
-    /// corpus and artifacts carry over.
-    pub fn last_run_records(&self) -> [PathBuf; 4] {
+    /// corpus and artifacts carry over; the next run writes its own record.
+    pub fn last_run_records(&self) -> [PathBuf; 7] {
         [
             self.report(),
             self.report_partial(),
-            self.minimized(),
+            self.record_partial(),
             self.merge_log(),
+            self.legacy_id(),
+            self.legacy_budget(),
+            self.legacy_minimized(),
         ]
     }
 }
@@ -122,7 +137,10 @@ mod tests {
     #[test]
     fn a_property_lives_under_its_slugs() {
         let dir = PropertyDir::new(Path::new("/c"), "my-crate::bin/x", "m::t");
-        assert_eq!(dir.id(), Path::new("/c/my-crate__bin_x/m__t/id"));
+        assert_eq!(
+            dir.record(),
+            Path::new("/c/my-crate__bin_x/m__t/record.json")
+        );
         assert_eq!(dir.corpus(), Path::new("/c/my-crate__bin_x/m__t/corpus"));
         assert_eq!(
             PropertyDir::key("my-crate::bin/x", "m::t"),

@@ -45,6 +45,10 @@ fn wrap(root: &Path, extra: &[(&str, &str)]) -> std::process::Output {
         .expect("runs")
 }
 
+fn record(dir: &Path) -> serde_json::Value {
+    serde_json::from_str(&read(dir.join("record.json"))).unwrap()
+}
+
 fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path.as_ref()).unwrap_or_else(|e| panic!("{}: {e}", path.as_ref().display()))
 }
@@ -66,11 +70,25 @@ fn a_passing_run_leaves_its_records_and_a_merged_corpus() {
     );
     assert!(stdout.contains("threads: 1"), "{stdout}");
     assert_eq!(read(dir.join("stderr.log")), "fuzzing\n");
-    assert_eq!(read(dir.join("id")), "my-crate::fuzz\tm::prop\n");
-    assert_eq!(read(dir.join("budget")), "7\tuniform\n");
+    let r = record(&dir);
+    assert_eq!(r["schema"], 1);
+    assert_eq!(r["binary"], "my-crate::fuzz");
+    assert_eq!(r["test"], "m::prop");
+    assert_eq!(r["runner"], "nextest");
+    assert_eq!(r["engine"], "libfuzzer");
+    assert_eq!(
+        r["budget"],
+        serde_json::json!({"seconds": 7, "reason": "uniform"})
+    );
+    assert_eq!(r["exit"], serde_json::json!({"code": 0}));
     assert_eq!(read(dir.join("report.json")), "{\"final\":true}\n");
     assert!(read(dir.join("merge.log")).contains("MERGE-OUTER: successful"));
-    assert!(read(dir.join("minimized")).starts_with("3\t1\t"));
+    assert_eq!(r["merge"]["outcome"], "merged");
+    assert_eq!(
+        (&r["merge"]["before"], &r["merge"]["after"]),
+        (&3.into(), &1.into())
+    );
+    assert!(!dir.join("record.json.partial").exists());
     let corpus: Vec<_> = fs::read_dir(dir.join("corpus")).unwrap().collect();
     assert_eq!(corpus.len(), 1);
     assert!(!dir.join("corpus.merged").exists());
@@ -85,6 +103,9 @@ fn a_failing_run_exits_as_it_did_and_is_not_merged() {
     let dir = root.path().join("my-crate__fuzz/m__prop");
     assert!(!dir.join("merge.log").exists());
     assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
+    let r = record(&dir);
+    assert_eq!(r["exit"], serde_json::json!({"code": 3}));
+    assert_eq!(r["merge"], serde_json::Value::Null);
 }
 
 #[test]
@@ -94,7 +115,10 @@ fn a_failed_merge_keeps_the_corpus() {
     assert!(out.status.success(), "{out:?}");
     let dir = root.path().join("my-crate__fuzz/m__prop");
     assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
-    assert!(!dir.join("minimized").exists());
+    assert_eq!(
+        record(&dir)["merge"],
+        serde_json::json!({"outcome": "kept", "reason": "the merge exited with 1"})
+    );
     assert!(!dir.join("corpus.merged").exists());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -119,6 +143,7 @@ fn the_last_runs_records_go_and_the_corpus_stays() {
     fs::create_dir_all(dir.join("corpus")).unwrap();
     fs::write(dir.join("corpus/old"), "old").unwrap();
     fs::write(dir.join("minimized"), "stale").unwrap();
+    fs::write(dir.join("budget"), "stale").unwrap();
     fs::write(dir.join("report.json.partial"), "stale").unwrap();
     let out = wrap(
         root.path(),
@@ -127,7 +152,9 @@ fn the_last_runs_records_go_and_the_corpus_stays() {
     assert_eq!(out.status.code(), Some(1));
     assert!(dir.join("corpus/old").exists());
     assert!(!dir.join("minimized").exists());
+    assert!(!dir.join("budget").exists());
     assert!(!dir.join("report.json.partial").exists());
+    assert_eq!(record(&dir)["exit"], serde_json::json!({"code": 1}));
 }
 
 #[test]
@@ -145,7 +172,10 @@ fn calibration_sets_the_budget() {
     );
     assert!(out.status.success(), "{out:?}");
     let dir = root.path().join("my-crate__fuzz/m__prop");
-    assert_eq!(read(dir.join("budget")), "28\tnew\n");
+    assert_eq!(
+        record(&dir)["budget"],
+        serde_json::json!({"seconds": 28, "reason": "new"})
+    );
     assert!(read(dir.join("stdout.log")).contains("-max_total_time=28"));
 }
 

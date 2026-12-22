@@ -7,7 +7,7 @@
 //! stats file for the report; libFuzzer and LibAFL report from inside the
 //! property's process.
 
-use crate::{budget::Budget, layout::PropertyDir, process, runner::Runner};
+use crate::{budget::Budget, layout::PropertyDir, process, record::Merge, runner::Runner};
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsString,
@@ -15,28 +15,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What a corpus merge did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Minimized {
-    pub before: usize,
-    pub after: usize,
-    pub seconds: u64,
-}
-
 pub trait Engine {
+    /// The engine's name, for the record.
+    fn name(&self) -> &'static str;
+
     /// The environment for one fuzzing run of the property in `dir`.
     fn fuzz_env(&self, dir: &PropertyDir, budget: &Budget) -> Result<Vec<(&'static str, String)>>;
 
     /// Shrinks the corpus in `dir` to the inputs that keep its coverage, by
-    /// running `command` again, for at most `limit`.  `Ok(None)` when the
-    /// merge did not succeed: the old corpus stays, whatever the merge did.
+    /// running `command` again, for at most `limit`.  Unless the merge
+    /// succeeded, the old corpus stays, whatever the merge did.
     fn minimize(
         &self,
         dir: &PropertyDir,
         command: &[OsString],
         runner: &dyn Runner,
         limit: Duration,
-    ) -> Result<Option<Minimized>>;
+    ) -> Result<Merge>;
 }
 
 /// libFuzzer, which bolero runs in the property's process and configures
@@ -73,6 +68,10 @@ fn arg(path: &Path) -> Result<String> {
 }
 
 impl Engine for LibFuzzer {
+    fn name(&self) -> &'static str {
+        "libfuzzer"
+    }
+
     fn fuzz_env(&self, dir: &PropertyDir, budget: &Budget) -> Result<Vec<(&'static str, String)>> {
         let args = self.args(&[
             format!("-max_total_time={}", budget.seconds),
@@ -88,7 +87,7 @@ impl Engine for LibFuzzer {
         command: &[OsString],
         runner: &dyn Runner,
         limit: Duration,
-    ) -> Result<Option<Minimized>> {
+    ) -> Result<Merge> {
         let started = Instant::now();
         let merged = dir.merged();
         remove_dir_if_present(&merged)?;
@@ -112,19 +111,28 @@ impl Engine for LibFuzzer {
             // Keep the old corpus unless libFuzzer says the merge succeeded: a
             // merge that ran the wrong test, or could not relaunch at all,
             // must not empty it.
-            let succeeded = status.is_some_and(|s| s.success())
-                && merge_succeeded(&std::fs::read_to_string(dir.merge_log())?);
+            let kept = |reason: String| Ok(Merge::Kept { reason });
+            match status {
+                None => return kept(format!("the merge ran out of its {}s", limit.as_secs())),
+                Some(s) if !s.success() => {
+                    return kept(format!("the merge exited with {}", process::exit_code(s)))
+                }
+                Some(_) => {}
+            }
+            if !merge_succeeded(&std::fs::read_to_string(dir.merge_log())?) {
+                return kept("libFuzzer did not report a successful merge".into());
+            }
             let after = count_files(&merged)?;
-            if !succeeded || after == 0 {
-                return Ok(None);
+            if after == 0 {
+                return kept("the merge kept no inputs".into());
             }
             remove_dir_if_present(&dir.corpus())?;
             std::fs::rename(&merged, dir.corpus())?;
-            Ok(Some(Minimized {
+            Ok(Merge::Merged {
                 before,
                 after,
                 seconds: started.elapsed().as_secs(),
-            }))
+            })
         })();
         remove_dir_if_present(&merged)?;
         remove_dir_if_present(&scratch)?;
@@ -162,7 +170,7 @@ fn scratch_dir() -> Result<std::path::PathBuf> {
 }
 
 /// Files under `dir`, at any depth; 0 if it does not exist.
-pub fn count_files(dir: &Path) -> Result<usize> {
+pub fn count_files(dir: &Path) -> Result<u64> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         r => r.with_context(|| format!("reading {}", dir.display()))?,

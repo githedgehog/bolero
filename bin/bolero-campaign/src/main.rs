@@ -32,6 +32,7 @@ mod config;
 mod engine;
 mod layout;
 mod process;
+mod record;
 mod runner;
 mod stats;
 mod wrap;

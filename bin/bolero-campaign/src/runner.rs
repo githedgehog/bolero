@@ -17,6 +17,9 @@ pub struct Property {
 }
 
 pub trait Runner {
+    /// The runner's name, for the record.
+    fn name(&self) -> &'static str;
+
     fn property(&self) -> &Property;
 
     /// Settles what the property's process needs, before it starts.
@@ -30,6 +33,10 @@ pub struct Nextest {
 }
 
 impl Runner for Nextest {
+    fn name(&self) -> &'static str {
+        "nextest"
+    }
+
     fn property(&self) -> &Property {
         &self.property
     }

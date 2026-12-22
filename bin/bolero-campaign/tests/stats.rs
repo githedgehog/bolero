@@ -59,6 +59,19 @@ fn a_row_per_fuzzed_property() {
         &[("corpus/input", "x"), ("stderr.log", "fuzzing\n")],
     );
     property(r, "bin/plain", &[("id", "my-bin\tm::plain\n")]);
+    // A record from this version's wrapper, beside the earlier campaign's
+    // files of `done`.
+    property(
+        r,
+        "bin/recorded",
+        &[
+            ("report.json", &report(true, 20_010, 55)),
+            (
+                "record.json",
+                r#"{"schema":1,"binary":"my-bin","test":"m::recorded","runner":"nextest","engine":"libfuzzer","budget":{"seconds":40,"reason":"new"},"exit":{"code":0},"merge":{"outcome":"merged","before":8,"after":2,"seconds":3}}"#,
+            ),
+        ],
+    );
 
     let out = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
         .args(["stats".as_ref(), r.as_os_str()])
@@ -66,7 +79,7 @@ fn a_row_per_fuzzed_property() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let summary = String::from_utf8_lossy(&out.stdout);
-    assert!(summary.starts_with("3 properties fuzzed\n"), "{summary}");
+    assert!(summary.starts_with("4 properties fuzzed\n"), "{summary}");
     assert!(
         summary.contains("2 quiet doublings after 16384 executions"),
         "{summary}"
@@ -75,13 +88,13 @@ fn a_row_per_fuzzed_property() {
     assert!(summary.contains("  no-report   1\n"), "{summary}");
     assert!(summary.contains("  unfinished  1\n"), "{summary}");
     assert!(
-        summary.contains("merged      1: 9 inputs to 3 in 1 s"),
+        summary.contains("merged      2: 17 inputs to 5 in 4 s"),
         "{summary}"
     );
 
     let jsonl = fs::read_to_string(r.join("stats.jsonl")).unwrap();
     let rows: Vec<&str> = jsonl.lines().collect();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     // Sorted by binary, then test; the keys in their fixed order.
     assert_eq!(
         rows[0],
@@ -113,7 +126,12 @@ fn a_row_per_fuzzed_property() {
         header.starts_with("binary\ttest\tsource\tverdict\tclasses\t"),
         "{header}"
     );
-    assert_eq!(tsv.lines().count(), 4);
+    assert_eq!(tsv.lines().count(), 5);
+    assert!(
+        rows[3].starts_with(r#"{"binary":"my-bin","test":"m::recorded","budget_s":40,"budget_reason":"new","merged_from":8,"merged_to":2,"merge_s":3,"#),
+        "{}",
+        rows[3]
+    );
 }
 
 #[test]
