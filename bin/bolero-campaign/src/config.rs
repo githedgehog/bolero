@@ -10,7 +10,7 @@ use std::path::PathBuf;
 pub const ROOT: &str = "BOLERO_CAMPAIGN_ROOT";
 /// The time budget for each property, in seconds.  Required.
 pub const SECONDS: &str = "BOLERO_CAMPAIGN_SECONDS";
-/// A calibration index from an earlier campaign; see [`crate::budget`].
+/// An earlier campaign's `stats.jsonl`, to budget by; see [`crate::budget`].
 pub const CALIBRATED: &str = "BOLERO_CAMPAIGN_CALIBRATED";
 /// What to multiply the budget by for a property the index does not know, or
 /// knows to have failed.  Required with [`CALIBRATED`].

@@ -160,8 +160,13 @@ fn the_last_runs_records_go_and_the_corpus_stays() {
 #[test]
 fn calibration_sets_the_budget() {
     let root = tempfile::tempdir().unwrap();
-    let index = root.path().join(".calibrated");
-    fs::write(&index, "my-crate__fuzz/other\tknown\n").unwrap();
+    // An earlier campaign's stats, which do not know this property.
+    let index = root.path().join("stats.jsonl");
+    fs::write(
+        &index,
+        "{\"binary\":\"my-crate::fuzz\",\"test\":\"other\",\"classes\":[]}\n",
+    )
+    .unwrap();
     let out = wrap(
         root.path(),
         &[

@@ -1,14 +1,13 @@
 //! How long a property may fuzz.
 //!
-//! Without calibration every property gets the campaign's budget.  With a
-//! calibration index from an earlier campaign, a property the index knows gets
-//! it too; one it does not know (a new property), or knows to have failed,
-//! gets the budget times the new-property factor.
-//!
-//! An index has a line per property: `<slug(binary)>/<slug(test)>\t<class>`,
-//! where the class is `known` or `finding`.
+//! Without calibration every property gets the campaign's budget.  With an
+//! earlier campaign's `stats.jsonl` (see `stats`), a property it has a row for
+//! gets it too; one it has no row for (a new property), or a row with the
+//! class `finding`, gets the budget times the new-property factor.  Rows match
+//! by directory, so a property keeps its calibration as long as its slugs
+//! stay the same.
 
-use crate::config::Config;
+use crate::{config::Config, layout::PropertyDir};
 use anyhow::{Context, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,91 +43,104 @@ impl Budget {
     /// The budget for the property with calibration key `key`.
     pub fn choose(config: &Config, key: &str) -> Result<Self> {
         let Some((index, factor)) = &config.calibrated else {
-            return Ok(Self::from_index(config.seconds, key, None));
+            return Self::from_index(config.seconds, key, None);
         };
         let text = std::fs::read_to_string(index)
-            .with_context(|| format!("reading the calibration index {}", index.display()))?;
-        Ok(Self::from_index(
-            config.seconds,
-            key,
-            Some((&text, *factor)),
-        ))
+            .with_context(|| format!("reading the calibration {}", index.display()))?;
+        Self::from_index(config.seconds, key, Some((&text, *factor)))
+            .with_context(|| format!("reading the calibration {}", index.display()))
     }
 
-    fn from_index(seconds: u64, key: &str, index: Option<(&str, u64)>) -> Self {
+    fn from_index(seconds: u64, key: &str, index: Option<(&str, u64)>) -> Result<Self> {
         let Some((text, factor)) = index else {
-            return Self {
+            return Ok(Self {
                 seconds,
                 reason: Reason::Uniform,
-            };
+            });
         };
-        let class = text
+        let mut reason = Reason::New;
+        for (i, line) in text
             .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find(|(k, _)| *k == key)
-            .map(|(_, class)| class);
-        let reason = match class {
-            Some("known") => Reason::Known,
-            Some("finding") => Reason::Finding,
-            _ => Reason::New,
-        };
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
+            let row: Row = serde_json::from_str(line).with_context(|| format!("line {}", i + 1))?;
+            if PropertyDir::key(&row.binary, &row.test) == key {
+                reason = if row.classes.iter().any(|c| c == "finding") {
+                    Reason::Finding
+                } else {
+                    Reason::Known
+                };
+                break;
+            }
+        }
         let seconds = match reason {
             Reason::Known | Reason::Uniform => seconds,
             Reason::Finding | Reason::New => seconds.saturating_mul(factor),
         };
-        Self { seconds, reason }
+        Ok(Self { seconds, reason })
     }
+}
+
+/// The part of a `stats.jsonl` row calibration reads.
+#[derive(serde::Deserialize)]
+struct Row {
+    binary: String,
+    test: String,
+    classes: Vec<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const INDEX: &str = "b/old\tknown\nb/broken\tfinding\n";
+    const STATS: &str = concat!(
+        r#"{"binary":"my-crate::fuzz","test":"m::old","classes":[]}"#,
+        "\n",
+        r#"{"binary":"my-crate::fuzz","test":"m::broken","classes":["finding","slow"]}"#,
+        "\n\n",
+    );
+
+    fn budget(key: &str) -> Budget {
+        Budget::from_index(20, key, Some((STATS, 4))).unwrap()
+    }
 
     #[test]
     fn without_calibration_every_property_gets_the_budget() {
-        let b = Budget::from_index(20, "b/old", None);
+        let b = Budget::from_index(20, "b/old", None).unwrap();
         assert_eq!((b.seconds, b.reason), (20, Reason::Uniform));
     }
 
     #[test]
     fn calibration_extends_new_and_failed_properties() {
-        let b = |key| Budget::from_index(20, key, Some((INDEX, 4)));
         assert_eq!(
-            b("b/old"),
+            budget("my-crate__fuzz/m__old"),
             Budget {
                 seconds: 20,
                 reason: Reason::Known
             }
         );
         assert_eq!(
-            b("b/broken"),
+            budget("my-crate__fuzz/m__broken"),
             Budget {
                 seconds: 80,
                 reason: Reason::Finding
             }
         );
         assert_eq!(
-            b("b/fresh"),
+            budget("my-crate__fuzz/m__fresh"),
             Budget {
                 seconds: 80,
                 reason: Reason::New
             }
         );
         // A key is matched whole, not as a prefix.
-        assert_eq!(b("b/ol").reason, Reason::New);
+        assert_eq!(budget("my-crate__fuzz/m__ol").reason, Reason::New);
     }
 
     #[test]
-    fn an_unknown_class_counts_as_new() {
-        let b = Budget::from_index(20, "b/x", Some(("b/x\tsomething\n", 3)));
-        assert_eq!(
-            b,
-            Budget {
-                seconds: 60,
-                reason: Reason::New
-            }
-        );
+    fn a_row_this_cannot_read_is_an_error() {
+        let error = Budget::from_index(20, "b/x", Some(("{}\n", 4))).unwrap_err();
+        assert!(format!("{error:#}").contains("line 1"), "{error:#}");
     }
 }
