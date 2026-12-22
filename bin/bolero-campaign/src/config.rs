@@ -1,0 +1,141 @@
+//! A campaign's settings, from `BOLERO_CAMPAIGN_*` environment variables.
+//!
+//! The test runner passes its environment through to each property's wrapper,
+//! so the variables are how whoever starts a campaign configures it.
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::PathBuf;
+
+/// Where each property's directory goes.  Required.
+pub const ROOT: &str = "BOLERO_CAMPAIGN_ROOT";
+/// The time budget for each property, in seconds.  Required.
+pub const SECONDS: &str = "BOLERO_CAMPAIGN_SECONDS";
+/// A calibration index from an earlier campaign; see [`crate::budget`].
+pub const CALIBRATED: &str = "BOLERO_CAMPAIGN_CALIBRATED";
+/// What to multiply the budget by for a property the index does not know, or
+/// knows to have failed.  Required with [`CALIBRATED`].
+pub const NEW_FACTOR: &str = "BOLERO_CAMPAIGN_NEW_FACTOR";
+/// How long a corpus merge after the run may take, in seconds; 0 skips it.
+pub const MERGE_SECONDS: &str = "BOLERO_CAMPAIGN_MERGE_SECONDS";
+/// The engine inside the property's process.  Default `libfuzzer`.
+pub const ENGINE: &str = "BOLERO_CAMPAIGN_ENGINE";
+/// libFuzzer flags shared by every property, separated by spaces.
+pub const LIBFUZZER_FLAGS: &str = "BOLERO_CAMPAIGN_LIBFUZZER_FLAGS";
+
+const DEFAULT_MERGE_SECONDS: u64 = 600;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    LibFuzzer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub root: PathBuf,
+    pub seconds: u64,
+    /// The calibration index and the factor for properties not known to it.
+    pub calibrated: Option<(PathBuf, u64)>,
+    pub merge_seconds: u64,
+    pub engine: EngineKind,
+    pub libfuzzer_flags: String,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads the settings through `lookup`, which returns a variable's value,
+    /// or `None` when it is unset.  An empty value counts as unset.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |name: &str| lookup(name).filter(|v| !v.is_empty());
+        let required = |name: &str| get(name).ok_or_else(|| anyhow!("{name} is not set"));
+        let number = |name: &str, value: String| {
+            value
+                .parse::<u64>()
+                .with_context(|| format!("{name}={value:?} is not a whole number"))
+        };
+        let root = PathBuf::from(required(ROOT)?);
+        let seconds = number(SECONDS, required(SECONDS)?)?;
+        let calibrated = match get(CALIBRATED) {
+            None => None,
+            Some(index) => Some((
+                PathBuf::from(index),
+                number(NEW_FACTOR, required(NEW_FACTOR)?)?,
+            )),
+        };
+        let merge_seconds = match get(MERGE_SECONDS) {
+            None => DEFAULT_MERGE_SECONDS,
+            Some(v) => number(MERGE_SECONDS, v)?,
+        };
+        let engine = match get(ENGINE).as_deref() {
+            None | Some("libfuzzer") => EngineKind::LibFuzzer,
+            Some(other) => bail!("{ENGINE}={other:?}: the only engine so far is libfuzzer"),
+        };
+        Ok(Self {
+            root,
+            seconds,
+            calibrated,
+            merge_seconds,
+            engine,
+            libfuzzer_flags: get(LIBFUZZER_FLAGS).unwrap_or_default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn config(vars: &[(&str, &str)]) -> Result<Config> {
+        let vars: HashMap<_, _> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn the_least_a_campaign_needs() {
+        let c = config(&[(ROOT, "/c"), (SECONDS, "20")]).unwrap();
+        assert_eq!(
+            c,
+            Config {
+                root: "/c".into(),
+                seconds: 20,
+                calibrated: None,
+                merge_seconds: 600,
+                engine: EngineKind::LibFuzzer,
+                libfuzzer_flags: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn every_setting() {
+        let c = config(&[
+            (ROOT, "/c"),
+            (SECONDS, "20"),
+            (CALIBRATED, "/c/.calibrated"),
+            (NEW_FACTOR, "4"),
+            (MERGE_SECONDS, "0"),
+            (ENGINE, "libfuzzer"),
+            (LIBFUZZER_FLAGS, "-max_len=4096 -len_control=0"),
+        ])
+        .unwrap();
+        assert_eq!(c.calibrated, Some(("/c/.calibrated".into(), 4)));
+        assert_eq!(c.merge_seconds, 0);
+        assert_eq!(c.libfuzzer_flags, "-max_len=4096 -len_control=0");
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let error = |vars| config(vars).unwrap_err().to_string();
+        assert!(error(&[(SECONDS, "20")]).contains(ROOT));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "")]).contains(SECONDS));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "20s")]).contains("whole number"));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (CALIBRATED, "/i")]).contains(NEW_FACTOR));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (ENGINE, "afl")]).contains("afl"));
+    }
+}

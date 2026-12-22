@@ -1,0 +1,127 @@
+//! Where a property's records go.
+//!
+//! `<root>/<slug(binary)>/<slug(test)>/`, with the names in [`PropertyDir`].
+//! Tools that read a campaign (calibration, pruning, a CI cache) depend on
+//! this shape.
+
+use std::path::{Path, PathBuf};
+
+/// A binary or test name as one directory name: every byte outside
+/// `A-Za-z0-9_.-` becomes `_`, as `tr -c 'A-Za-z0-9_.-' _` does, so a
+/// character of several bytes becomes several `_`.  Distinct names can share
+/// a slug; `id` keeps the original names.
+pub fn slug(name: &str) -> String {
+    name.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// One property's directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyDir(PathBuf);
+
+impl PropertyDir {
+    pub fn new(root: &Path, binary: &str, test: &str) -> Self {
+        Self(root.join(slug(binary)).join(slug(test)))
+    }
+
+    /// The property's key in a calibration index: `<slug(binary)>/<slug(test)>`.
+    pub fn key(binary: &str, test: &str) -> String {
+        format!("{}/{}", slug(binary), slug(test))
+    }
+
+    /// Inputs that reached new coverage; the engine reads and adds to it.
+    pub fn corpus(&self) -> PathBuf {
+        self.0.join("corpus")
+    }
+
+    /// Inputs that failed.
+    pub fn artifacts(&self) -> PathBuf {
+        self.0.join("artifacts")
+    }
+
+    /// Bolero's report on the last run (`BOLERO_REPORT`).
+    pub fn report(&self) -> PathBuf {
+        self.0.join("report.json")
+    }
+
+    /// Where bolero writes a report before renaming it over [`Self::report`].
+    pub fn report_partial(&self) -> PathBuf {
+        self.0.join("report.json.partial")
+    }
+
+    /// `<binary>\t<test>`: the names the slugs came from.
+    pub fn id(&self) -> PathBuf {
+        self.0.join("id")
+    }
+
+    /// `<seconds>\t<reason>`; see [`crate::budget`].
+    pub fn budget(&self) -> PathBuf {
+        self.0.join("budget")
+    }
+
+    /// `<inputs before>\t<inputs after>\t<seconds>` after a corpus merge.
+    pub fn minimized(&self) -> PathBuf {
+        self.0.join("minimized")
+    }
+
+    /// The corpus merge's output.
+    pub fn merge_log(&self) -> PathBuf {
+        self.0.join("merge.log")
+    }
+
+    /// Where a merge writes the smaller corpus before it replaces the old one.
+    pub fn merged(&self) -> PathBuf {
+        self.0.join("corpus.merged")
+    }
+
+    pub fn stderr_log(&self) -> PathBuf {
+        self.0.join("stderr.log")
+    }
+
+    pub fn stdout_log(&self) -> PathBuf {
+        self.0.join("stdout.log")
+    }
+
+    /// The records of the last run, removed before the next one starts.  The
+    /// corpus and artifacts carry over.
+    pub fn last_run_records(&self) -> [PathBuf; 4] {
+        [
+            self.report(),
+            self.report_partial(),
+            self.minimized(),
+            self.merge_log(),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_keep_safe_characters_only() {
+        assert_eq!(slug("dataplane-lpm"), "dataplane-lpm");
+        assert_eq!(slug("prefix::ip::tests::v4"), "prefix__ip__tests__v4");
+        assert_eq!(slug("a b/c.d_e"), "a_b_c.d_e");
+        // One `_` per byte, as tr makes it.
+        assert_eq!(slug("ü"), "__");
+    }
+
+    #[test]
+    fn a_property_lives_under_its_slugs() {
+        let dir = PropertyDir::new(Path::new("/c"), "my-crate::bin/x", "m::t");
+        assert_eq!(dir.id(), Path::new("/c/my-crate__bin_x/m__t/id"));
+        assert_eq!(dir.corpus(), Path::new("/c/my-crate__bin_x/m__t/corpus"));
+        assert_eq!(
+            PropertyDir::key("my-crate::bin/x", "m::t"),
+            "my-crate__bin_x/m__t"
+        );
+    }
+}

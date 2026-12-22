@@ -1,0 +1,237 @@
+//! The fuzzing engine inside a property's process.
+//!
+//! An engine driver turns a property's directory and budget into the
+//! environment its engine reads, and shrinks a corpus after a run if the
+//! engine can.  Only libFuzzer so far.  Engines whose fuzzer runs in a process
+//! of its own (AFL, honggfuzz) would also need a driver to watch the fuzzer's
+//! stats file for the report; libFuzzer and LibAFL report from inside the
+//! property's process.
+
+use crate::{budget::Budget, layout::PropertyDir, process, runner::Runner};
+use anyhow::{bail, Context, Result};
+use std::{
+    ffi::OsString,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// What a corpus merge did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Minimized {
+    pub before: usize,
+    pub after: usize,
+    pub seconds: u64,
+}
+
+pub trait Engine {
+    /// The environment for one fuzzing run of the property in `dir`.
+    fn fuzz_env(&self, dir: &PropertyDir, budget: &Budget) -> Result<Vec<(&'static str, String)>>;
+
+    /// Shrinks the corpus in `dir` to the inputs that keep its coverage, by
+    /// running `command` again, for at most `limit`.  `Ok(None)` when the
+    /// merge did not succeed: the old corpus stays, whatever the merge did.
+    fn minimize(
+        &self,
+        dir: &PropertyDir,
+        command: &[OsString],
+        runner: &dyn Runner,
+        limit: Duration,
+    ) -> Result<Option<Minimized>>;
+}
+
+/// libFuzzer, which bolero runs in the property's process and configures
+/// with `BOLERO_LIBFUZZER_ARGS`.
+pub struct LibFuzzer {
+    /// Flags for every run, separated by spaces.
+    pub flags: String,
+}
+
+impl LibFuzzer {
+    /// bolero splits `BOLERO_LIBFUZZER_ARGS` on single spaces, so no part of
+    /// it may hold one.  Others read it too (a VM runner forwarding the corpus
+    /// into a guest, say), so keep its shape: flags, then the directories.
+    fn args(&self, rest: &[String]) -> String {
+        self.flags
+            .split(' ')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .chain(rest.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// A path as one libFuzzer argument.
+fn arg(path: &Path) -> Result<String> {
+    let s = path
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", path.display()))?;
+    if s.contains(char::is_whitespace) {
+        bail!("{s} holds whitespace, which bolero's libFuzzer arguments cannot");
+    }
+    Ok(s.to_string())
+}
+
+impl Engine for LibFuzzer {
+    fn fuzz_env(&self, dir: &PropertyDir, budget: &Budget) -> Result<Vec<(&'static str, String)>> {
+        let args = self.args(&[
+            format!("-max_total_time={}", budget.seconds),
+            format!("-artifact_prefix={}/", arg(&dir.artifacts())?),
+            arg(&dir.corpus())?,
+        ]);
+        Ok(vec![("BOLERO_LIBFUZZER_ARGS", args)])
+    }
+
+    fn minimize(
+        &self,
+        dir: &PropertyDir,
+        command: &[OsString],
+        runner: &dyn Runner,
+        limit: Duration,
+    ) -> Result<Option<Minimized>> {
+        let started = Instant::now();
+        let merged = dir.merged();
+        remove_dir_if_present(&merged)?;
+        std::fs::create_dir(&merged)?;
+        // A merge that crashes writes its artifact here, not among the
+        // property's: the run itself passed.
+        let scratch = scratch_dir()?;
+        let before = count_files(&dir.corpus())?;
+        // bolero names the property to libFuzzer's relaunch itself.
+        let args = self.args(&[
+            "-merge=1".to_string(),
+            format!("-artifact_prefix={}/", arg(&scratch)?),
+            arg(&merged)?,
+            arg(&dir.corpus())?,
+        ]);
+        let mut cmd = process::command(command)?;
+        runner.prepare(&mut cmd);
+        cmd.env("BOLERO_LIBFUZZER_ARGS", args);
+        let status = process::run_logged(cmd, &dir.merge_log(), limit)?;
+        let result = (|| {
+            // Keep the old corpus unless libFuzzer says the merge succeeded: a
+            // merge that ran the wrong test, or could not relaunch at all,
+            // must not empty it.
+            let succeeded = status.is_some_and(|s| s.success())
+                && merge_succeeded(&std::fs::read_to_string(dir.merge_log())?);
+            let after = count_files(&merged)?;
+            if !succeeded || after == 0 {
+                return Ok(None);
+            }
+            remove_dir_if_present(&dir.corpus())?;
+            std::fs::rename(&merged, dir.corpus())?;
+            Ok(Some(Minimized {
+                before,
+                after,
+                seconds: started.elapsed().as_secs(),
+            }))
+        })();
+        remove_dir_if_present(&merged)?;
+        remove_dir_if_present(&scratch)?;
+        result
+    }
+}
+
+/// libFuzzer's outer merge process prints this once the merged corpus is
+/// complete.
+fn merge_succeeded(log: &str) -> bool {
+    log.lines()
+        .any(|l| l.starts_with("MERGE-OUTER: successful"))
+}
+
+fn remove_dir_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn scratch_dir() -> Result<std::path::PathBuf> {
+    let base = std::env::temp_dir();
+    for n in 0u32.. {
+        let dir = base.join(format!("bolero-campaign-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    unreachable!()
+}
+
+/// Files under `dir`, at any depth; 0 if it does not exist.
+pub fn count_files(dir: &Path) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        r => r.with_context(|| format!("reading {}", dir.display()))?,
+    };
+    let mut n = 0;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            n += count_files(&entry.path())?;
+        } else if kind.is_file() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Reason;
+
+    #[test]
+    fn the_args_keep_their_shape() {
+        let engine = LibFuzzer {
+            flags: "-max_len=4096  -len_control=0 ".into(),
+        };
+        let dir = PropertyDir::new(Path::new("/c"), "b", "t");
+        let budget = Budget {
+            seconds: 20,
+            reason: Reason::Uniform,
+        };
+        assert_eq!(
+            engine.fuzz_env(&dir, &budget).unwrap(),
+            [(
+                "BOLERO_LIBFUZZER_ARGS",
+                "-max_len=4096 -len_control=0 -max_total_time=20 \
+                 -artifact_prefix=/c/b/t/artifacts/ /c/b/t/corpus"
+                    .to_string()
+            )]
+        );
+        // No flags leaves no empty argument.
+        let bare = LibFuzzer {
+            flags: String::new(),
+        };
+        assert!(bare.fuzz_env(&dir, &budget).unwrap()[0]
+            .1
+            .starts_with("-max_total_time"));
+    }
+
+    #[test]
+    fn a_root_with_whitespace_is_refused() {
+        let engine = LibFuzzer {
+            flags: String::new(),
+        };
+        let dir = PropertyDir::new(Path::new("/my campaign"), "b", "t");
+        let budget = Budget {
+            seconds: 1,
+            reason: Reason::Uniform,
+        };
+        assert!(engine.fuzz_env(&dir, &budget).is_err());
+    }
+
+    #[test]
+    fn only_the_outer_success_line_counts() {
+        assert!(merge_succeeded(
+            "MERGE-OUTER: 3 files\nMERGE-OUTER: successful in 1 attempt(s)\n"
+        ));
+        assert!(!merge_succeeded("MERGE-INNER: successful\n"));
+        assert!(!merge_succeeded("  MERGE-OUTER: successful\n"));
+    }
+}

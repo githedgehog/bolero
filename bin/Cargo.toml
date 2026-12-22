@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "bolero-campaign",
     "cargo-bolero",
 ]
 resolver = "2"
