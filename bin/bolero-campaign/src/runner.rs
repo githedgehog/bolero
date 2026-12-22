@@ -1,9 +1,9 @@
 //! The test runner that starts a property's process.
 //!
 //! A runner names the property its wrapper was started for, and knows what
-//! the process needs to run one property alone.  Only nextest runs
-//! wrappers today; cargo-bolero, or libtest without a runner, would be a
-//! second implementation.
+//! the process needs to run one property alone.  nextest starts wrappers
+//! itself; for a test binary with only libtest's own harness, `run` is the
+//! runner, and names each property to its wrapper (see [`Libtest`]).
 
 use anyhow::{bail, Result};
 use std::process::Command;
@@ -50,17 +50,54 @@ impl Runner for Nextest {
     }
 }
 
-/// The runner that started this process, from its environment.
-pub fn detect(lookup: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Runner>> {
-    match (lookup("NEXTEST_BINARY_ID"), lookup("NEXTEST_TEST_NAME")) {
-        (Some(binary), Some(test)) => Ok(Box::new(Nextest {
-            property: Property { binary, test },
-        })),
-        _ => bail!(
-            "no test runner found: NEXTEST_BINARY_ID and NEXTEST_TEST_NAME are \
-             not set (only nextest runs wrappers so far)"
-        ),
+/// libtest's own harness, one test a process (`<binary> --exact <test>`),
+/// with the property named in [`BINARY`] and [`TEST`]: by `run`, or by any
+/// other runner that sets them.
+pub struct Libtest {
+    property: Property,
+}
+
+/// The name of a [`Libtest`] property's binary, as its directory is named.
+pub const BINARY: &str = "BOLERO_CAMPAIGN_BINARY";
+/// The name of a [`Libtest`] property, as libtest lists it.
+pub const TEST: &str = "BOLERO_CAMPAIGN_TEST";
+
+impl Runner for Libtest {
+    fn name(&self) -> &'static str {
+        "libtest"
     }
+
+    fn property(&self) -> &Property {
+        &self.property
+    }
+
+    fn prepare(&self, command: &mut Command) {
+        // As for nextest: the test on libtest's main thread, without the
+        // 60-second timer.
+        command.env("RUST_TEST_THREADS", "1");
+    }
+}
+
+/// The runner that started this process, from its environment.  Names set
+/// for this tool come first, so that `run` under nextest still names its own
+/// properties.
+pub fn detect(lookup: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Runner>> {
+    let named = |b: &str, t: &str| {
+        Some(Property {
+            binary: lookup(b).filter(|v| !v.is_empty())?,
+            test: lookup(t).filter(|v| !v.is_empty())?,
+        })
+    };
+    if let Some(property) = named(BINARY, TEST) {
+        return Ok(Box::new(Libtest { property }));
+    }
+    if let Some(property) = named("NEXTEST_BINARY_ID", "NEXTEST_TEST_NAME") {
+        return Ok(Box::new(Nextest { property }));
+    }
+    bail!(
+        "no test runner found: neither {BINARY} and {TEST} nor \
+         NEXTEST_BINARY_ID and NEXTEST_TEST_NAME are set"
+    )
 }
 
 #[cfg(test)]
@@ -86,6 +123,20 @@ mod tests {
         runner.prepare(&mut command);
         let envs: Vec<_> = command.get_envs().collect();
         assert_eq!(envs, [("RUST_TEST_THREADS".as_ref(), Some("1".as_ref()))]);
+    }
+
+    #[test]
+    fn names_for_this_tool_come_first() {
+        let runner = detect(|name| match name {
+            "NEXTEST_BINARY_ID" => Some("outer".into()),
+            "NEXTEST_TEST_NAME" => Some("outer".into()),
+            BINARY => Some("my_tests".into()),
+            TEST => Some("m::t".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(runner.name(), "libtest");
+        assert_eq!(runner.property().binary, "my_tests");
     }
 
     #[test]

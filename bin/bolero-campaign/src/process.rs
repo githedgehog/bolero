@@ -9,6 +9,7 @@ use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -31,9 +32,14 @@ pub fn exit_code(status: ExitStatus) -> u8 {
     }
 }
 
-/// Runs `cmd`, copying its stdout and stderr both to this process's and to
-/// `stdout_log` and `stderr_log`.
-pub fn run_teed(mut cmd: Command, stdout_log: &Path, stderr_log: &Path) -> Result<ExitStatus> {
+/// Runs `cmd`, copying its stdout and stderr to `stdout_log` and
+/// `stderr_log` and, if `echo`, to this process's.
+pub fn run_teed(
+    mut cmd: Command,
+    stdout_log: &Path,
+    stderr_log: &Path,
+    echo: bool,
+) -> Result<ExitStatus> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -42,12 +48,12 @@ pub fn run_teed(mut cmd: Command, stdout_log: &Path, stderr_log: &Path) -> Resul
     let out = tee(
         child.stdout.take(),
         File::create(stdout_log)?,
-        std::io::stdout(),
+        echo.then(std::io::stdout),
     );
     let err = tee(
         child.stderr.take(),
         File::create(stderr_log)?,
-        std::io::stderr(),
+        echo.then(std::io::stderr),
     );
     let status = child.wait()?;
     // A grandchild can keep the pipes open after the child exits; wait for
@@ -60,7 +66,7 @@ pub fn run_teed(mut cmd: Command, stdout_log: &Path, stderr_log: &Path) -> Resul
 fn tee(
     from: Option<impl Read + Send + 'static>,
     mut file: File,
-    mut to: impl Write + Send + 'static,
+    mut to: Option<impl Write + Send + 'static>,
 ) -> thread::JoinHandle<std::io::Result<()>> {
     thread::spawn(move || {
         let Some(mut from) = from else { return Ok(()) };
@@ -74,7 +80,9 @@ fn tee(
             };
             file.write_all(&buf[..n])?;
             // The runner may have stopped reading; the log still matters.
-            let _ = to.write_all(&buf[..n]).and_then(|()| to.flush());
+            if let Some(to) = &mut to {
+                let _ = to.write_all(&buf[..n]).and_then(|()| to.flush());
+            }
         }
     })
 }
@@ -97,12 +105,35 @@ pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Optio
     wait_until(&mut child, Instant::now() + limit)
 }
 
+/// Runs `cmd` in a process group of its own, as [`run_logged`] does, for at
+/// most `limit` or until `stop` is set, leaving its stdio as `cmd` has it.
+/// `None` if it ran out of time or was stopped.
+pub fn run_limited(
+    mut cmd: Command,
+    limit: Duration,
+    stop: &AtomicBool,
+) -> Result<Option<ExitStatus>> {
+    let mut child = cmd
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    wait_or_stop(&mut child, Instant::now() + limit, Some(stop))
+}
+
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>> {
+    wait_or_stop(child, deadline, None)
+}
+
+fn wait_or_stop(
+    child: &mut Child,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             // SAFETY: kill(2) with a negative pid signals that process group;
             // the child leads it (process_group(0)).
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
@@ -135,7 +166,8 @@ mod tests {
     fn output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-        let status = run_teed(sh("echo to-out; echo to-err >&2; exit 4"), &out, &err).unwrap();
+        let status =
+            run_teed(sh("echo to-out; echo to-err >&2; exit 4"), &out, &err, true).unwrap();
         assert_eq!(status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "to-out\n");
         assert_eq!(std::fs::read_to_string(err).unwrap(), "to-err\n");

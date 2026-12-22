@@ -21,6 +21,10 @@ pub const MERGE_SECONDS: &str = "BOLERO_CAMPAIGN_MERGE_SECONDS";
 pub const ENGINE: &str = "BOLERO_CAMPAIGN_ENGINE";
 /// libFuzzer flags shared by every property, separated by spaces.
 pub const LIBFUZZER_FLAGS: &str = "BOLERO_CAMPAIGN_LIBFUZZER_FLAGS";
+/// `0` keeps a property's output out of the wrapper's own stdout and stderr
+/// (it still goes to the property's logs).  `run` sets it, so that its
+/// properties do not interleave their output.
+pub const ECHO: &str = "BOLERO_CAMPAIGN_ECHO";
 
 const DEFAULT_MERGE_SECONDS: u64 = 600;
 
@@ -38,9 +42,16 @@ pub struct Config {
     pub merge_seconds: u64,
     pub engine: EngineKind,
     pub libfuzzer_flags: String,
+    pub echo: bool,
 }
 
 impl Config {
+    /// The longest budget a property can get.
+    pub fn longest(&self) -> u64 {
+        let factor = self.calibrated.as_ref().map_or(1, |(_, factor)| *factor);
+        self.seconds.saturating_mul(factor)
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -79,6 +90,7 @@ impl Config {
             merge_seconds,
             engine,
             libfuzzer_flags: get(LIBFUZZER_FLAGS).unwrap_or_default(),
+            echo: get(ECHO).as_deref() != Some("0"),
         })
     }
 }
@@ -108,6 +120,7 @@ mod tests {
                 merge_seconds: 600,
                 engine: EngineKind::LibFuzzer,
                 libfuzzer_flags: String::new(),
+                echo: true,
             }
         );
     }
@@ -117,14 +130,17 @@ mod tests {
         let c = config(&[
             (ROOT, "/c"),
             (SECONDS, "20"),
-            (CALIBRATED, "/c/.calibrated"),
+            (CALIBRATED, "/c/stats.jsonl"),
             (NEW_FACTOR, "4"),
             (MERGE_SECONDS, "0"),
             (ENGINE, "libfuzzer"),
             (LIBFUZZER_FLAGS, "-max_len=4096 -len_control=0"),
+            (ECHO, "0"),
         ])
         .unwrap();
-        assert_eq!(c.calibrated, Some(("/c/.calibrated".into(), 4)));
+        assert_eq!(c.calibrated, Some(("/c/stats.jsonl".into(), 4)));
+        assert_eq!(c.longest(), 80);
+        assert!(!c.echo);
         assert_eq!(c.merge_seconds, 0);
         assert_eq!(c.libfuzzer_flags, "-max_len=4096 -len_control=0");
     }

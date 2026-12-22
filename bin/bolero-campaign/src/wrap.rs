@@ -72,7 +72,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     cmd.envs(engine.fuzz_env(&dir, &budget)?);
     // Set for this run alone, so that the merge cannot replace the report.
     cmd.env("BOLERO_REPORT", dir.report());
-    let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log())?;
+    let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log(), config.echo)?;
     record.exit = Some(match (status.code(), status.signal()) {
         (Some(code), _) => Exit::Code(code),
         (None, Some(signal)) => Exit::Signal(signal),

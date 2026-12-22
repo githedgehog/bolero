@@ -13,7 +13,7 @@
 //! interface of its own:
 //!
 //! - the test runner that starts the property's process and names it
-//!   ([`runner`]; nextest for now), and
+//!   ([`runner`]: nextest, or libtest's own harness under `run`), and
 //! - the fuzzing engine inside that process ([`engine`]; libFuzzer for now).
 //!
 //! It knows nothing about the project it runs in.  Settings come from
@@ -27,8 +27,12 @@
 //! - `stats <root> [--top N]`: a row per property from bolero's reports, in
 //!   `stats.tsv` and `stats.jsonl`, a summary, and the inputs that failed.
 //!   Drops the records of properties that ran but kept nothing first.
-//! - `list <root> [--runner nextest] -- <command>...`: run the runner's list
-//!   command and keep the properties it names in `<root>/.tests`.
+//! - `run <root> [--jobs N] -- <test binary>...`: a whole campaign over test
+//!   binaries without nextest, `run` itself the runner (libtest's harness,
+//!   one test a process), each test through `wrap`.
+//! - `list <root> [--runner nextest|libtest] -- ...`: list the campaign's
+//!   tests, by the runner's list command or by asking each test binary, and
+//!   keep them in `<root>/.tests`.
 //! - `prune <root>`: after a campaign, drop the directories of properties
 //!   `.tests` no longer names.
 //! - `replay -- <command>...`: run a property's test, as a test runner's
@@ -44,6 +48,7 @@ mod process;
 mod prune;
 mod record;
 mod replay;
+mod run;
 mod runner;
 mod stats;
 mod wrap;
@@ -52,7 +57,9 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]
        bolero-campaign stats <campaign root> [--top N]
+       bolero-campaign run <campaign root> [--jobs N] -- [<name>=]<test binary>...
        bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
+       bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...
        bolero-campaign prune <campaign root>
        bolero-campaign replay -- <command> [<arg>...]";
 
@@ -70,6 +77,7 @@ fn main() -> ExitCode {
         },
         Some("list") => list::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
+        Some("run") => run::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {
