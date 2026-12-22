@@ -47,7 +47,20 @@ impl Runner for Nextest {
         // over 60 seconds" timer adds coverage mid-run.  One test thread runs
         // the test on the main thread, with no timer.
         command.env("RUST_TEST_THREADS", "1");
+        name_to_relaunch(command, &self.property);
     }
+}
+
+/// Names the libtest test to the engine's relaunches of the binary (a
+/// libFuzzer merge's inner process, say), which run that test alone.  bolero
+/// would otherwise guess the name from the function that calls it, which is
+/// not the test when the call is in a helper or in a function a test macro
+/// generates (n-vm runs a test's body in one), and then the relaunch runs no
+/// test at all.  The runner knows the name for certain.
+fn name_to_relaunch(command: &mut Command, property: &Property) {
+    command
+        .env("BOLERO_LIBTEST_HARNESS", "1")
+        .env("BOLERO_TEST_NAME", &property.test);
 }
 
 /// libtest's own harness, one test a process (`<binary> --exact <test>`),
@@ -73,8 +86,9 @@ impl Runner for Libtest {
 
     fn prepare(&self, command: &mut Command) {
         // As for nextest: the test on libtest's main thread, without the
-        // 60-second timer.
+        // 60-second timer, and its name for relaunches.
         command.env("RUST_TEST_THREADS", "1");
+        name_to_relaunch(command, &self.property);
     }
 }
 
@@ -121,8 +135,16 @@ mod tests {
         );
         let mut command = Command::new("true");
         runner.prepare(&mut command);
-        let envs: Vec<_> = command.get_envs().collect();
-        assert_eq!(envs, [("RUST_TEST_THREADS".as_ref(), Some("1".as_ref()))]);
+        let mut envs: Vec<_> = command.get_envs().collect();
+        envs.sort();
+        assert_eq!(
+            envs,
+            [
+                ("BOLERO_LIBTEST_HARNESS".as_ref(), Some("1".as_ref())),
+                ("BOLERO_TEST_NAME".as_ref(), Some("m::t".as_ref())),
+                ("RUST_TEST_THREADS".as_ref(), Some("1".as_ref())),
+            ]
+        );
     }
 
     #[test]

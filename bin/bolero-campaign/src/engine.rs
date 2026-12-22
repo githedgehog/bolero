@@ -96,7 +96,8 @@ impl Engine for LibFuzzer {
         // property's: the run itself passed.
         let scratch = scratch_dir()?;
         let before = count_files(&dir.corpus())?;
-        // bolero names the property to libFuzzer's relaunch itself.
+        // The runner names the test to libFuzzer's relaunch (see
+        // `Runner::prepare`).
         let args = self.args(&[
             "-merge=1".to_string(),
             format!("-artifact_prefix={}/", arg(&scratch)?),
