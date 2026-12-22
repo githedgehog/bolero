@@ -43,14 +43,38 @@ pub mod fuzzer {
     #[derive(Debug, Default)]
     pub struct LibFuzzerEngine {
         target: String,
+        harnessed: bool,
     }
 
     impl LibFuzzerEngine {
         pub fn new(location: TargetLocation) -> Self {
             Self {
                 target: location.item_path(),
+                harnessed: location.is_harnessed(),
             }
         }
+    }
+
+    /// The variables a relaunch of this binary needs to run `target` again,
+    /// beyond those `is_set` says are set already.
+    ///
+    /// libFuzzer relaunches the binary for `-merge`, `-fork` and `-jobs`, and
+    /// bolero-fixes.patch passes these two to the relaunch. Without them, a
+    /// libtest harness relaunched runs every test in the binary rather than
+    /// this one, and a merge then measures the wrong target. Whoever already
+    /// set them, such as cargo-bolero, keeps its values.
+    pub(crate) fn relaunch_env(
+        harnessed: bool,
+        target: &str,
+        is_set: impl Fn(&str) -> bool,
+    ) -> Vec<(&'static str, String)> {
+        if !harnessed || is_set("BOLERO_LIBTEST_HARNESS") {
+            return vec![];
+        }
+        vec![
+            ("BOLERO_LIBTEST_HARNESS", "1".to_string()),
+            ("BOLERO_TEST_NAME", target.to_string()),
+        ]
     }
 
     /// One fuzzer, and so one run, per process.
@@ -115,7 +139,7 @@ pub mod fuzzer {
             let mut report = GeneratorReport::default();
 
             let mut iteration = 0u64;
-            start(self.target, &mut |slice: &[u8]| {
+            start(self.target, self.harnessed, &mut |slice: &[u8]| {
                 // Clear any on_failure callback from the previous iteration, then reset
                 // the per-iteration context fields before running this input.
                 bolero_engine::test_context::clear_on_failure();
@@ -202,7 +226,7 @@ pub mod fuzzer {
             let mut driver = Some(driver);
 
             let mut iteration = 0u64;
-            start(self.target, &mut |slice: &[u8]| {
+            start(self.target, self.harnessed, &mut |slice: &[u8]| {
                 // extend the lifetime of the slice so it can be stored in TLS
                 let input: &'static [u8] = unsafe { core::mem::transmute::<&[u8], &[u8]>(slice) };
 
@@ -312,7 +336,7 @@ pub mod fuzzer {
         }
     }
 
-    fn start<F: FnMut(&[u8])>(target: String, run_one_test: &mut F) -> Never {
+    fn start<F: FnMut(&[u8])>(target: String, harnessed: bool, run_one_test: &mut F) -> Never {
         unsafe {
             TESTFN = Some(std::mem::transmute::<TestFn, TestFn>(
                 run_one_test as &mut dyn FnMut(&[u8]),
@@ -336,6 +360,12 @@ pub mod fuzzer {
             "__BOLERO_LIBFUZZER_RECURSE",
             (recursion_level + 1).to_string(),
         );
+
+        for (name, value) in
+            relaunch_env(harnessed, &target, |name| std::env::var_os(name).is_some())
+        {
+            std::env::set_var(name, value);
+        }
 
         // create a vector of NULL terminated strings
         let args = std::env::args()
@@ -365,6 +395,35 @@ pub mod fuzzer {
         let res = unsafe { LLVMFuzzerStartTest(args.len() as c_int, c_args.as_ptr()) };
 
         std::process::exit(res);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::relaunch_env;
+
+        #[test]
+        fn a_harnessed_target_is_named_to_its_relaunch() {
+            assert_eq!(
+                relaunch_env(true, "a::b::fuzz", |_| false),
+                vec![
+                    ("BOLERO_LIBTEST_HARNESS", "1".to_string()),
+                    ("BOLERO_TEST_NAME", "a::b::fuzz".to_string()),
+                ]
+            );
+        }
+
+        #[test]
+        fn an_unharnessed_target_needs_nothing() {
+            assert!(relaunch_env(false, "a::b::fuzz", |_| false).is_empty());
+        }
+
+        #[test]
+        fn variables_set_already_are_kept() {
+            assert!(
+                relaunch_env(true, "a::b::fuzz", |name| name == "BOLERO_LIBTEST_HARNESS")
+                    .is_empty()
+            );
+        }
     }
 
     #[doc(hidden)]
