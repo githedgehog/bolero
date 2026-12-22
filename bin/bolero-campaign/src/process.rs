@@ -6,7 +6,10 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::FromRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicI32, Ordering},
@@ -128,7 +131,11 @@ pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Optio
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    wait_or_stop(&mut child, Instant::now() + limit, Duration::ZERO)
+    wait_or_stop(
+        &mut child,
+        Instant::now().checked_add(limit),
+        Duration::ZERO,
+    )
 }
 
 /// How long [`run_limited`] gives a command between SIGTERM and SIGKILL.
@@ -146,22 +153,73 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<ExitStatu
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    wait_or_stop(&mut child, Instant::now() + limit, GRACE)
+    wait_or_stop(&mut child, Instant::now().checked_add(limit), GRACE)
 }
 
-/// Waits for `child`, the leader of its process group, until `deadline` or a
+/// How long [`run_captured`] waits, after its command exits, for processes it
+/// left behind to close its output.
+pub const LEAK: Duration = Duration::from_secs(1);
+
+/// [`run_limited`], with `cmd`'s stdout and stderr together in one buffer,
+/// in the order the command wrote them.
+pub fn run_captured(mut cmd: Command, limit: Duration) -> Result<(Option<ExitStatus>, Vec<u8>)> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe2(2) fills `ends` with two new descriptors, which the
+    // Files below then own.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("making a pipe");
+    }
+    let (mut read, write) = unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) };
+    cmd.stdout(write.try_clone()?).stderr(write);
+    let mut child = cmd
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    // The pipe ends at EOF only once no one holds its write end, the
+    // Command's copies included.
+    drop(cmd);
+    let (chunks, received) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = [0; 1 << 16];
+        while let Ok(n @ 1..) = read.read(&mut buffer) {
+            if chunks.send(buffer[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let status = wait_or_stop(&mut child, Instant::now().checked_add(limit), GRACE)?;
+    // A stopped command's group is gone, but one that exited may have left
+    // processes behind holding the pipe open: they get [`LEAK`] to finish.
+    let mut output = Vec::new();
+    loop {
+        match received.recv_timeout(LEAK) {
+            Ok(chunk) => output.extend(chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                output.extend_from_slice(
+                    b"\n[bolero-campaign: processes the command left behind still hold its output]\n",
+                );
+                break;
+            }
+        }
+    }
+    Ok((status, output))
+}
+
+/// Waits for `child`, the leader of its process group, until `deadline` (if
+/// any: a limit too long to reach has none) or a
 /// [`stop_signal`]; then stops the group, with SIGTERM and `grace` to act on
 /// it if `grace` is not zero, and SIGKILL.
 fn wait_or_stop(
     child: &mut Child,
-    deadline: Instant,
+    deadline: Option<Instant>,
     grace: Duration,
 ) -> Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if Instant::now() >= deadline || stop_signal().is_some() {
+        if deadline.is_some_and(|d| Instant::now() >= d) || stop_signal().is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(50));
@@ -207,6 +265,33 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script]);
         cmd
+    }
+
+    #[test]
+    fn captured_output_keeps_both_streams_in_order() {
+        let (status, output) = run_captured(
+            sh("echo one; echo two >&2; echo three; exit 4"),
+            Duration::MAX,
+        )
+        .unwrap();
+        assert_eq!(exit_code(status.unwrap()), 4);
+        assert_eq!(output, b"one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn captured_output_does_not_wait_for_what_a_command_left_behind() {
+        let start = Instant::now();
+        let (status, output) =
+            run_captured(sh("echo started; sleep 5 & exit 0"), Duration::MAX).unwrap();
+        assert!(status.unwrap().success());
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.starts_with("started\n"), "{output}");
+        assert!(output.contains("still hold its output"), "{output}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! `list`, `prune` and `replay` end to end.
+//! `list`, `prune` and `replay` (as a wrapper and as a runner) end to end.
 
 use std::{
     fs,
@@ -161,4 +161,83 @@ fn replay_adds_the_kept_corpus() {
             .code(),
         Some(7)
     );
+}
+
+/// A test binary with libtest's harness: `m::kept` and `m::fresh` print the
+/// corpus they replay, and `m::fail` fails.
+const HARNESSED: &str = r#"#!/bin/sh
+case "$*" in
+"--list --format terse") printf 'm::kept: test\nm::fresh: test\nm::fail: test\n' ;;
+"--exact m::kept" | "--exact m::fresh") echo "replaying [${BOLERO_CORPUS_DIRS:-}]" ;;
+"--exact m::fail") echo "it broke" >&2; exit 101 ;;
+*) echo "unexpected arguments: $*" >&2; exit 2 ;;
+esac
+"#;
+
+/// A test binary without a harness: one property, run with no arguments.
+const BARE: &str = r#"#!/bin/sh
+if [ -n "${CARGO_BOLERO_SELECT:-}" ]; then
+    echo '{"__bolero_target":"v0.5.0","is_harnessed":false,"test_name":"bare"}'
+    exit 0
+fi
+[ $# -eq 0 ] || exit 2
+[ -n "${BOLERO_CORPUS_DIRS:-}" ] || exit 3
+"#;
+
+#[test]
+fn replay_runs_each_test_alone_with_its_kept_corpus() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let write = |name: &str, script: &str| {
+        let path = bin.path().join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let harnessed = write("props-0123456789abcdef", HARNESSED);
+    let bare = write("bare", BARE);
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["props/m__kept/corpus", "bare/bare/corpus"] {
+        let corpus = root.path().join(dir);
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(corpus.join("input"), "a").unwrap();
+    }
+    let before = fs::read_dir(root.path()).unwrap().count();
+
+    let out = tool(
+        &[
+            "replay",
+            root_str(root.path()),
+            "--jobs",
+            "2",
+            "--",
+            &harnessed,
+            &bare,
+        ],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // Each test ran alone, with its corpus if one was kept.
+    assert!(
+        stdout.contains("PASS [") && stdout.contains("props m::kept  (1 kept inputs)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("bare bare  (1 kept inputs)"), "{stdout}");
+    assert!(stdout.contains("props m::fresh\n"), "{stdout}");
+    // A failed test's output follows its line; a passing test's does not.
+    assert!(stdout.contains("props m::fail\nit broke\n"), "{stdout}");
+    assert!(!stdout.contains("replaying"), "{stdout}");
+    assert!(
+        stdout.contains("4 of 4 tests ran: 3 passed, 1 failed"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("2 of them replayed a corpus"), "{stdout}");
+    // It wrote nothing under the root.
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), before);
+
+    // A root that is not there is an error, not a run without corpora.
+    let missing = root.path().join("missing");
+    let out = tool(&["replay", missing.to_str().unwrap(), "--", &bare], &[]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

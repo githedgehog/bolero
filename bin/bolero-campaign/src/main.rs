@@ -39,6 +39,9 @@
 //! - `replay -- <command>...`: run a property's test, as a test runner's
 //!   wrapper, with the corpus a campaign kept for it (from
 //!   `BOLERO_CAMPAIGN_REPLAY_ROOT`) as extra inputs.
+//! - `replay <root> [--jobs N] -- <test binary>...`: every test in the
+//!   binaries without nextest, `replay` itself the runner, each with the
+//!   corpus kept for it under `<root>`.
 
 mod budget;
 mod config;
@@ -62,7 +65,8 @@ const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]
        bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
        bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...
        bolero-campaign prune <campaign root>
-       bolero-campaign replay -- <command> [<arg>...]";
+       bolero-campaign replay -- <command> [<arg>...]
+       bolero-campaign replay <campaign root> [--jobs N] -- [<name>=]<test binary>...";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -72,10 +76,7 @@ fn main() -> ExitCode {
             _ => Err(anyhow::anyhow!("{USAGE}")),
         },
         Some("stats") => stats::main(&args[1..]),
-        Some("replay") => match args.get(1).and_then(|a| a.to_str()) {
-            Some("--") if args.len() > 2 => replay::main(&args[2..]),
-            _ => Err(anyhow::anyhow!("{USAGE}")),
-        },
+        Some("replay") => replay::main(&args[1..]),
         Some("list") => list::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
         Some("run") => run::main(&args[1..]),

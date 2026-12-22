@@ -42,37 +42,81 @@ const USAGE: &str =
 pub const SLACK: u64 = 600;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub enum Outcome {
     Pass,
     Fail(u8),
     Timeout,
     Stopped,
 }
 
-pub fn main(args: &[OsString]) -> Result<u8> {
-    let split = args.iter().position(|a| a == "--").context(USAGE)?;
-    let (options, binaries) = (&args[..split], &args[split + 1..]);
-    let mut root = None;
-    let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut it = options.iter().map(|a| a.to_str().context(USAGE));
-    while let Some(arg) = it.next() {
-        match arg? {
-            "--jobs" => {
-                jobs = it
-                    .next()
-                    .transpose()?
-                    .and_then(|n| n.parse().ok())
-                    .filter(|&n| n > 0)
-                    .context(USAGE)?;
-            }
-            a if a.starts_with("--") || root.is_some() => bail!("{USAGE}"),
-            a => root = Some(PathBuf::from(a)),
+impl Outcome {
+    /// What a test's process came to: [`process::run_limited`]'s status.
+    pub fn of(status: Option<std::process::ExitStatus>) -> Self {
+        match status {
+            Some(s) if s.success() => Outcome::Pass,
+            Some(s) => Outcome::Fail(process::exit_code(s)),
+            None if process::stop_signal().is_some() => Outcome::Stopped,
+            None => Outcome::Timeout,
         }
     }
-    let root = root.context(USAGE)?;
-    if binaries.is_empty() {
-        bail!("{USAGE}");
+}
+
+/// The arguments `run` and `replay`'s runner share: `<campaign root>
+/// [--jobs N] -- [<name>=]<test binary>...`.
+pub struct Args {
+    pub root: PathBuf,
+    pub jobs: usize,
+    pub binaries: Vec<Binary>,
+}
+
+impl Args {
+    pub fn parse(args: &[OsString], usage: &str) -> Result<Self> {
+        let split = args
+            .iter()
+            .position(|a| a == "--")
+            .context(usage.to_string())?;
+        let (options, binaries) = (&args[..split], &args[split + 1..]);
+        let mut root = None;
+        let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut it = options
+            .iter()
+            .map(|a| a.to_str().context(usage.to_string()));
+        while let Some(arg) = it.next() {
+            match arg? {
+                "--jobs" => {
+                    jobs = it
+                        .next()
+                        .transpose()?
+                        .and_then(|n| n.parse().ok())
+                        .filter(|&n| n > 0)
+                        .context(usage.to_string())?;
+                }
+                a if a.starts_with("--") || root.is_some() => bail!("{usage}"),
+                a => root = Some(PathBuf::from(a)),
+            }
+        }
+        let root = root.context(usage.to_string())?;
+        if binaries.is_empty() {
+            bail!("{usage}");
+        }
+        let binaries = binaries
+            .iter()
+            .map(|a| Binary::parse(a))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            root,
+            jobs,
+            binaries,
+        })
     }
+}
+
+pub fn main(args: &[OsString]) -> Result<u8> {
+    let Args {
+        root,
+        jobs,
+        binaries,
+    } = Args::parse(args, USAGE)?;
     let root_text = root
         .to_str()
         .context("the campaign root is not UTF-8")?
@@ -85,10 +129,6 @@ pub fn main(args: &[OsString]) -> Result<u8> {
             std::env::var(name).ok()
         }
     })?;
-    let binaries = binaries
-        .iter()
-        .map(|a| Binary::parse(a))
-        .collect::<Result<Vec<_>>>()?;
 
     fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
     fs::write(prune::started_file(&root), "")?;
@@ -106,26 +146,53 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     process::catch_stop_signals();
 
     let total = tests.len();
+    let results = each_test(tests, jobs, |test| {
+        let (outcome, took) = run_one(&exe, &root_text, test, limit)?;
+        report(outcome, took, test, "");
+        Ok(outcome)
+    })?;
+    let passed = summarize(&results, total);
+    for (test, outcome) in &results {
+        if !matches!(outcome, Outcome::Pass | Outcome::Stopped) {
+            println!(
+                "  {}  (see {})",
+                PropertyDir::key(&test.binary.name, &test.name),
+                PropertyDir::new(&root, &test.binary.name, &test.name)
+                    .stderr_log()
+                    .display()
+            );
+        }
+    }
+    println!(
+        "summarise it with: bolero-campaign stats {}",
+        root.display()
+    );
+    Ok(exit_status(passed, total))
+}
+
+/// Runs `one` on each test, `jobs` at a time, and gives each test's result,
+/// sorted by binary and test.  Starts no test after a [`process::stop_signal`]
+/// (catch them first); stops at the first error.
+pub fn each_test<R: Send>(
+    tests: Vec<Test>,
+    jobs: usize,
+    one: impl Fn(&Test) -> Result<R> + Sync,
+) -> Result<Vec<(Test, R)>> {
+    let total = tests.len();
     let queue = Mutex::new(tests.into_iter());
     let results = Mutex::new(Vec::new());
     let errors = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(total) {
             scope.spawn(|| loop {
-                if process::stop_signal().is_some() {
+                if process::stop_signal().is_some() || !errors.lock().unwrap().is_empty() {
                     return;
                 }
                 let Some(test) = queue.lock().unwrap().next() else {
                     return;
                 };
-                match run_one(&exe, &root_text, &test, limit) {
-                    Ok((outcome, took)) => {
-                        report(outcome, took, &test.binary.name, &test.name);
-                        results
-                            .lock()
-                            .unwrap()
-                            .push((outcome, test.binary.name, test.name));
-                    }
+                match one(&test) {
+                    Ok(result) => results.lock().unwrap().push((test, result)),
                     Err(error) => errors.lock().unwrap().push(format!("{error:#}")),
                 }
             });
@@ -134,10 +201,14 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     if let Some(error) = errors.into_inner().unwrap().into_iter().next() {
         bail!(error);
     }
-
     let mut results = results.into_inner().unwrap();
-    results.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-    let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.0)).count();
+    results.sort_by(|a, b| (&a.0.binary.name, &a.0.name).cmp(&(&b.0.binary.name, &b.0.name)));
+    Ok(results)
+}
+
+/// Prints how the tests went, and gives the number that passed.
+pub fn summarize(results: &[(Test, Outcome)], total: usize) -> usize {
+    let count = |f: fn(&Outcome) -> bool| results.iter().filter(|r| f(&r.1)).count();
     let passed = count(|o| *o == Outcome::Pass);
     let stopped = count(|o| *o == Outcome::Stopped);
     println!(
@@ -151,23 +222,20 @@ pub fn main(args: &[OsString]) -> Result<u8> {
             String::new()
         },
     );
-    for (outcome, binary, test) in &results {
-        if !matches!(outcome, Outcome::Pass | Outcome::Stopped) {
-            println!(
-                "  {}  (see {})",
-                PropertyDir::key(binary, test),
-                PropertyDir::new(&root, binary, test).stderr_log().display()
-            );
-        }
-    }
-    println!(
-        "summarise it with: bolero-campaign stats {}",
-        root.display()
-    );
+    passed
+}
+
+/// The runner's exit status: 128 and the signal that stopped it, 0 if every
+/// test passed, or 1.
+pub fn exit_status(passed: usize, total: usize) -> u8 {
     if let Some(signal) = process::stop_signal() {
-        return Ok(128u8.wrapping_add(signal as u8));
+        return 128u8.wrapping_add(signal as u8);
     }
-    Ok(if passed == total { 0 } else { 1 })
+    if passed == total {
+        0
+    } else {
+        1
+    }
 }
 
 fn run_one(
@@ -195,26 +263,27 @@ fn run_one(
         .stdout(Stdio::null());
     let start = Instant::now();
     let status = process::run_limited(cmd, limit)?;
-    let outcome = match status {
-        Some(s) if s.success() => Outcome::Pass,
-        Some(s) => Outcome::Fail(process::exit_code(s)),
-        None if process::stop_signal().is_some() => Outcome::Stopped,
-        None => Outcome::Timeout,
-    };
-    Ok((outcome, start.elapsed()))
+    Ok((Outcome::of(status), start.elapsed()))
 }
 
-fn report(outcome: Outcome, took: Duration, binary: &str, test: &str) {
+/// Prints a line for a test, and `note` after it.
+pub fn report(outcome: Outcome, took: Duration, test: &Test, note: &str) {
+    report_to(&mut std::io::stdout().lock(), outcome, took, test, note);
+}
+
+/// [`report`], to `out`.
+pub fn report_to(out: &mut impl Write, outcome: Outcome, took: Duration, test: &Test, note: &str) {
     let status = match outcome {
         Outcome::Pass => "PASS".to_string(),
         Outcome::Fail(code) => format!("FAIL {code}"),
         Outcome::Timeout => "TIMEOUT".to_string(),
         Outcome::Stopped => "STOPPED".to_string(),
     };
-    let mut out = std::io::stdout().lock();
     let _ = writeln!(
         out,
-        "{status:>8} [{:>7.1}s] {binary} {test}",
-        took.as_secs_f64()
+        "{status:>8} [{:>7.1}s] {} {}{note}",
+        took.as_secs_f64(),
+        test.binary.name,
+        test.name
     );
 }
