@@ -398,6 +398,10 @@ impl Report {
     /// Prints the warning, if any and the report is final, and writes the
     /// report to the file named by [`REPORT_ENV`], if set.  A report is a
     /// diagnostic: failing to write one warns and carries on.
+    ///
+    /// Not under Kani: a proof has no environment or files, and code shared
+    /// by every engine must not call this.
+    #[cfg(not(kani))]
     pub fn publish(&self) {
         if self.is_final {
             if let Some(warning) = self.warning() {
@@ -418,6 +422,7 @@ impl Report {
 
     /// Writes the report to `path` through a sibling file renamed over it, so
     /// that a reader, or a run killed mid-write, never leaves half a report.
+    #[cfg(not(kani))]
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
