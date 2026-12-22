@@ -13,7 +13,7 @@
 //! interface of its own:
 //!
 //! - the test runner that starts the property's process and names it
-//!   ([`runner`]: nextest, or libtest's own harness under `run`), and
+//!   ([`runner`]: nextest, or `run`, over libtest's own harness or none), and
 //! - the fuzzing engine inside that process ([`engine`]; libFuzzer for now).
 //!
 //! It knows nothing about the project it runs in.  Settings come from
@@ -28,8 +28,9 @@
 //!   `stats.tsv` and `stats.jsonl`, a summary, and the inputs that failed.
 //!   Drops the records of properties that ran but kept nothing first.
 //! - `run <root> [--jobs N] -- <test binary>...`: a whole campaign over test
-//!   binaries without nextest, `run` itself the runner (libtest's harness,
-//!   one test a process), each test through `wrap`.
+//!   binaries without nextest, `run` itself the runner (one test a process,
+//!   by libtest's harness or, with `harness = false`, by `main`), each test
+//!   through `wrap`.
 //! - `list <root> [--runner nextest|libtest] -- ...`: list the campaign's
 //!   tests, by the runner's list command or by asking each test binary, and
 //!   keep them in `<root>/.tests`.

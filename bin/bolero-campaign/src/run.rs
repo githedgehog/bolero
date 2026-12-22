@@ -1,10 +1,12 @@
 //! `run <root> [--jobs N] -- [<name>=]<test binary>...`: a campaign over test
-//! binaries with only libtest's own harness, no nextest.
+//! binaries without nextest, with libtest's own harness or with none
+//! (`harness = false`).
 //!
 //! `run` is then the test runner: it lists every test in the binaries (see
 //! `list`), marks the campaign started, and runs each test alone through
-//! `wrap` (`<binary> --exact <test> --nocapture`), `--jobs` at a time, each
-//! named to its wrapper by the [`crate::runner::Libtest`] variables.  The
+//! `wrap` (`<binary> --exact <test> --nocapture`, or `<binary>` without a
+//! harness), `--jobs` at a time, each named to its wrapper by the
+//! [`crate::runner::Libtest`] variables.  The
 //! settings are `wrap`'s, from `BOLERO_CAMPAIGN_*` variables, except that
 //! the root is the argument.
 //!
@@ -16,7 +18,7 @@
 use crate::{
     config::{self, Config},
     layout::PropertyDir,
-    list::{self, Binary},
+    list::{self, Binary, Harness, Test},
     process, prune, runner,
 };
 use anyhow::{bail, Context, Result};
@@ -97,12 +99,12 @@ pub fn main(args: &[OsString]) -> Result<u8> {
 
     fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
     fs::write(prune::started_file(&root), "")?;
-    let tests = list::libtest_tests(&binaries)?;
+    let tests = list::binary_tests(&binaries)?;
     list::write(
         &root,
         &tests
             .iter()
-            .map(|(b, t)| (b.name.clone(), t.clone()))
+            .map(|t| (t.binary.name.clone(), t.name.clone()))
             .collect::<Vec<_>>(),
     )?;
 
@@ -123,13 +125,16 @@ pub fn main(args: &[OsString]) -> Result<u8> {
                 if STOP.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some((binary, test)) = queue.lock().unwrap().next() else {
+                let Some(test) = queue.lock().unwrap().next() else {
                     return;
                 };
-                match run_one(&exe, &root_text, &binary, &test, limit) {
+                match run_one(&exe, &root_text, &test, limit) {
                     Ok((outcome, took)) => {
-                        report(outcome, took, &binary.name, &test);
-                        results.lock().unwrap().push((outcome, binary.name, test));
+                        report(outcome, took, &test.binary.name, &test.name);
+                        results
+                            .lock()
+                            .unwrap()
+                            .push((outcome, test.binary.name, test.name));
                     }
                     Err(error) => errors.lock().unwrap().push(format!("{error:#}")),
                 }
@@ -178,19 +183,24 @@ pub fn main(args: &[OsString]) -> Result<u8> {
 fn run_one(
     exe: &std::path::Path,
     root: &str,
-    binary: &Binary,
-    test: &str,
+    test: &Test,
     limit: Duration,
 ) -> Result<(Outcome, Duration)> {
     let mut cmd = Command::new(exe);
-    cmd.arg("wrap")
-        .arg("--")
-        .arg(&binary.path)
-        .args(["--exact", test, "--nocapture"])
-        .env(config::ROOT, root)
+    cmd.arg("wrap").arg("--").arg(&test.binary.path);
+    match test.harness {
+        Harness::Libtest => {
+            cmd.args(["--exact", &test.name, "--nocapture"])
+                .env(runner::HARNESS, "libtest");
+        }
+        Harness::None => {
+            cmd.env(runner::HARNESS, "none");
+        }
+    }
+    cmd.env(config::ROOT, root)
         .env(config::ECHO, "0")
-        .env(runner::BINARY, &binary.name)
-        .env(runner::TEST, test)
+        .env(runner::BINARY, &test.binary.name)
+        .env(runner::TEST, &test.name)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     let start = Instant::now();

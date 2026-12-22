@@ -63,21 +63,29 @@ fn name_to_relaunch(command: &mut Command, property: &Property) {
         .env("BOLERO_TEST_NAME", &property.test);
 }
 
-/// libtest's own harness, one test a process (`<binary> --exact <test>`),
-/// with the property named in [`BINARY`] and [`TEST`]: by `run`, or by any
-/// other runner that sets them.
+/// A test binary run directly, one property a process, with the property
+/// named in [`BINARY`] and [`TEST`]: by `run`, or by any other runner that
+/// sets them.  The binary has libtest's harness (`<binary> --exact <test>`)
+/// unless [`HARNESS`] is `none` (`harness = false`, `<binary>` alone).
 pub struct Libtest {
     property: Property,
+    harnessed: bool,
 }
 
 /// The name of a [`Libtest`] property's binary, as its directory is named.
 pub const BINARY: &str = "BOLERO_CAMPAIGN_BINARY";
 /// The name of a [`Libtest`] property, as libtest lists it.
 pub const TEST: &str = "BOLERO_CAMPAIGN_TEST";
+/// `none` for a [`Libtest`] binary without libtest's harness.
+pub const HARNESS: &str = "BOLERO_CAMPAIGN_HARNESS";
 
 impl Runner for Libtest {
     fn name(&self) -> &'static str {
-        "libtest"
+        if self.harnessed {
+            "libtest"
+        } else {
+            "no-harness"
+        }
     }
 
     fn property(&self) -> &Property {
@@ -85,10 +93,18 @@ impl Runner for Libtest {
     }
 
     fn prepare(&self, command: &mut Command) {
-        // As for nextest: the test on libtest's main thread, without the
-        // 60-second timer, and its name for relaunches.
-        command.env("RUST_TEST_THREADS", "1");
-        name_to_relaunch(command, &self.property);
+        if self.harnessed {
+            // As for nextest: the test on libtest's main thread, without the
+            // 60-second timer, and its name for relaunches.
+            command.env("RUST_TEST_THREADS", "1");
+            name_to_relaunch(command, &self.property);
+        } else {
+            // A relaunch told of a libtest test would pass libtest's
+            // arguments to a `main` that has none.
+            command
+                .env_remove("BOLERO_LIBTEST_HARNESS")
+                .env_remove("BOLERO_TEST_NAME");
+        }
     }
 }
 
@@ -103,7 +119,15 @@ pub fn detect(lookup: impl Fn(&str) -> Option<String>) -> Result<Box<dyn Runner>
         })
     };
     if let Some(property) = named(BINARY, TEST) {
-        return Ok(Box::new(Libtest { property }));
+        let harnessed = match lookup(HARNESS).as_deref() {
+            None | Some("" | "libtest") => true,
+            Some("none") => false,
+            Some(other) => bail!("{HARNESS}={other:?}: libtest or none"),
+        };
+        return Ok(Box::new(Libtest {
+            property,
+            harnessed,
+        }));
     }
     if let Some(property) = named("NEXTEST_BINARY_ID", "NEXTEST_TEST_NAME") {
         return Ok(Box::new(Nextest { property }));
@@ -159,6 +183,34 @@ mod tests {
         .unwrap();
         assert_eq!(runner.name(), "libtest");
         assert_eq!(runner.property().binary, "my_tests");
+    }
+
+    #[test]
+    fn a_binary_without_a_harness_names_no_test_to_relaunches() {
+        let lookup = |harness: &'static str| {
+            move |name: &str| match name {
+                BINARY => Some("fuzz_bytes".into()),
+                TEST => Some("fuzz_bytes".into()),
+                HARNESS => Some(harness.into()),
+                _ => None,
+            }
+        };
+        let runner = detect(lookup("none")).unwrap();
+        assert_eq!(runner.name(), "no-harness");
+        let mut command = Command::new("true");
+        command.env("BOLERO_TEST_NAME", "inherited");
+        runner.prepare(&mut command);
+        let mut envs: Vec<_> = command.get_envs().collect();
+        envs.sort();
+        assert_eq!(
+            envs,
+            [
+                ("BOLERO_LIBTEST_HARNESS".as_ref(), None),
+                ("BOLERO_TEST_NAME".as_ref(), None),
+            ]
+        );
+        assert_eq!(detect(lookup("libtest")).unwrap().name(), "libtest");
+        assert!(detect(lookup("criterion")).is_err());
     }
 
     #[test]

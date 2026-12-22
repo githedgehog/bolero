@@ -3,7 +3,8 @@
 //!
 //! With nextest (the default), runs the runner's list command (which tests,
 //! from which build, is the caller's business); with libtest, asks each test
-//! binary for its tests.  Writes the directory of every test listed to
+//! binary for its tests (see [`binary_tests`]), a binary without libtest's
+//! harness included.  Writes the directory of every test listed to
 //! `<root>/.tests`, one `<slug(binary)>/<slug(test)>` a line.  `prune` keeps
 //! the directories listed there, so list before the campaign runs: an
 //! interrupted campaign then still keeps the corpora of the properties it
@@ -81,18 +82,62 @@ impl Binary {
     }
 }
 
-/// The tests `<binary> --list --format terse` printed: `<test>: test` lines
-/// (benchmarks are not tests).
-pub fn libtest_terse(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .filter_map(|line| line.strip_suffix(": test"))
-        .map(str::to_string)
-        .collect()
+/// How a test binary runs one property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harness {
+    /// libtest's: `<binary> --exact <test>`.
+    Libtest,
+    /// None (`harness = false`): the binary's `main` is the property, and
+    /// runs as `<binary>` alone.
+    None,
+}
+
+/// A property of a test binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Test {
+    pub binary: Binary,
+    pub name: String,
+    pub harness: Harness,
+}
+
+/// What [`binary_tests`]' listing printed, as `(test, harness)`.
+///
+/// libtest lists its tests as `<test>: test` lines (benchmarks are not
+/// tests).  A binary without libtest's harness ignores the arguments and runs
+/// its `main`, where bolero, asked by `CARGO_BOLERO_SELECT=all` as
+/// cargo-bolero asks it, prints its target as a line of JSON and returns
+/// without fuzzing.  That line names the binary's only property: bolero's
+/// `check!()` returns from `main` once it has printed.
+pub fn listing(stdout: &str) -> Result<Vec<(String, Harness)>> {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        is_harnessed: bool,
+        test_name: String,
+    }
+    let mut tests = Vec::new();
+    for line in stdout.lines() {
+        if let Some(test) = line.strip_suffix(": test") {
+            tests.push((test.to_string(), Harness::Libtest));
+        } else if line.starts_with(r#"{"__bolero_target""#) {
+            let target: Target = serde_json::from_str(line)
+                .with_context(|| format!("reading bolero's target from {line}"))?;
+            // A harnessed target prints only when its test runs, which
+            // listing does not do.
+            if !target.is_harnessed {
+                tests.push((target.test_name, Harness::None));
+            }
+        }
+    }
+    Ok(tests)
 }
 
 /// Every test in `binaries`, in order.
-pub fn libtest_tests(binaries: &[Binary]) -> Result<Vec<(Binary, String)>> {
+///
+/// Lists each binary as `CARGO_BOLERO_SELECT=all <binary> --list --format
+/// terse`, which either harness answers without running a test; see
+/// [`listing`].  Without a harness, the binary's `main` does run, so one
+/// that is not bolero's runs as it would anyway.
+pub fn binary_tests(binaries: &[Binary]) -> Result<Vec<Test>> {
     let mut tests = Vec::new();
     let mut names = std::collections::HashMap::new();
     for binary in binaries {
@@ -105,16 +150,16 @@ pub fn libtest_tests(binaries: &[Binary]) -> Result<Vec<(Binary, String)>> {
             );
         }
         let mut cmd = Command::new(&binary.path);
-        cmd.args(["--list", "--format", "terse"]);
-        let listed = list_output(cmd, binary.path.as_os_str()).with_context(|| {
-            format!(
-                "listing the tests of {} (a binary without libtest's harness, \
-                 `harness = false`, cannot list them)",
-                binary.path.display()
-            )
-        })?;
-        for test in libtest_terse(&listed) {
-            tests.push((binary.clone(), test));
+        cmd.args(["--list", "--format", "terse"])
+            .env("CARGO_BOLERO_SELECT", "all");
+        let listed = list_output(cmd, binary.path.as_os_str())
+            .with_context(|| format!("listing the tests of {}", binary.path.display()))?;
+        for (name, harness) in listing(&listed)? {
+            tests.push(Test {
+                binary: binary.clone(),
+                name,
+                harness,
+            });
         }
     }
     Ok(tests)
@@ -178,9 +223,9 @@ pub fn main(args: &[OsString]) -> Result<u8> {
             .iter()
             .map(|a| Binary::parse(a))
             .collect::<Result<Vec<_>>>()?;
-        libtest_tests(&binaries)?
+        binary_tests(&binaries)?
             .into_iter()
-            .map(|(binary, test)| (binary.name, test))
+            .map(|test| (test.binary.name, test.name))
             .collect()
     } else {
         let name = rest.first().context(USAGE)?;
@@ -213,8 +258,27 @@ mod tests {
 
     #[test]
     fn libtests_terse_format() {
-        let listed = libtest_terse("m::a: test\nm::b: bench\nm::c: test\n");
-        assert_eq!(listed, ["m::a", "m::c"]);
+        let listed = listing("m::a: test\nm::b: bench\nm::c: test\n").unwrap();
+        assert_eq!(
+            listed,
+            [
+                ("m::a".into(), Harness::Libtest),
+                ("m::c".into(), Harness::Libtest)
+            ]
+        );
+    }
+
+    /// The line bolero printed for examples/basic's `fuzz_bytes`, shortened.
+    #[test]
+    fn a_binary_without_a_harness_is_its_bolero_target() {
+        let listed = listing(
+            "\n{\"__bolero_target\":\"v0.5.0\",\"exe\":\"/t/fuzz_bytes-e700ec5ec0fb8403\",\
+             \"work_dir\":\"/b/tests/fuzz_bytes\",\"package_name\":\"basic\",\
+             \"is_harnessed\":false,\"test_name\":\"fuzz_bytes\"}\n",
+        )
+        .unwrap();
+        assert_eq!(listed, [("fuzz_bytes".into(), Harness::None)]);
+        assert!(listing("{\"__bolero_target\":\"v0.5.0\"}\n").is_err());
     }
 
     #[test]
