@@ -12,7 +12,7 @@
 //! keys and their order stay as they are.
 
 use crate::{
-    layout::PropertyDir,
+    layout::{property_dirs, PropertyDir},
     record::{Merge, Record},
 };
 use anyhow::{bail, Context, Result};
@@ -298,12 +298,91 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+/// The files a run leaves even when the property kept nothing.
+const RUN_RECORDS: [&str; 6] = [
+    "stderr.log",
+    "stdout.log",
+    "record.json",
+    "id",
+    "budget",
+    "minimized",
+];
+
+/// Drops the records of properties that ran without a report and kept no
+/// inputs (most of a campaign's tests are not properties at all), then the
+/// directories left empty.
+fn tidy(root: &Path) -> Result<()> {
+    for (_, dir) in property_dirs(root)? {
+        let property = PropertyDir::at(dir.clone());
+        if property.report().exists() {
+            continue;
+        }
+        let mut kept = 0;
+        for sub in subdirs(&dir)? {
+            kept += count_files(&sub, None)?;
+        }
+        if kept == 0 {
+            for name in RUN_RECORDS {
+                match fs::remove_file(dir.join(name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e)
+                            .with_context(|| format!("removing {}", dir.join(name).display()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    remove_empty_dirs(root, false)
+}
+
+/// Removes the empty directories under `dir`, deepest first, and `dir`
+/// itself if `this` and it ends up empty.
+fn remove_empty_dirs(dir: &Path, this: bool) -> Result<()> {
+    for sub in subdirs(dir)? {
+        remove_empty_dirs(&sub, true)?;
+    }
+    if this && fs::read_dir(dir)?.next().is_none() {
+        fs::remove_dir(dir).with_context(|| format!("removing {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// The inputs that failed, by property: every artifact but the slow ones.
+fn failures(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for (_, dir) in property_dirs(root)? {
+        let artifacts = PropertyDir::at(dir).artifacts();
+        let entries = match fs::read_dir(&artifacts) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", artifacts.display())),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("slow-unit-")
+            {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+        found.extend(files);
+    }
+    Ok(found)
+}
+
 /// The rows, and the plateau rule the reports were judged by.
 fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
     let mut rows = Vec::new();
     let mut rule = None;
-    for bin in subdirs(root)? {
-        for dir in subdirs(&bin)? {
+    for (_, dir) in property_dirs(root)? {
+        {
+            let bin = dir.parent().map(Path::to_path_buf).unwrap_or_default();
             let property = PropertyDir::at(dir.clone());
             let text = read_or_empty(&property.report())?;
             let report: Option<Report> = if text.is_empty() {
@@ -714,6 +793,7 @@ pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
         }
     }
     let root = root.context(USAGE)?;
+    tidy(&root)?;
     let (rows, rule) = collect(&root)?;
     if rows.is_empty() {
         eprintln!(
@@ -737,6 +817,17 @@ pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
         tsv_path.display(),
         jsonl_path.display()
     );
+    let failed = failures(&root)?;
+    if !failed.is_empty() {
+        println!(
+            "\ninputs that failed (to replay one, run its test from an ordinary, \
+             non-fuzzing build with BOLERO_CORPUS_DIRS=<its directory> \
+             BOLERO_CORPUS_REPLAY=all):"
+        );
+        for path in failed {
+            println!("  {}", path.display());
+        }
+    }
     Ok(0)
 }
 

@@ -1,6 +1,6 @@
 //! `stats` end to end, on a campaign root with each kind of property
 //! directory: a final report, a run killed mid-way, a property with inputs but
-//! no report, and a test that never fuzzed.
+//! no report, and a test that never fuzzed (whose records it drops).
 
 use std::{fs, path::Path, process::Command};
 
@@ -132,6 +132,18 @@ fn a_row_per_fuzzed_property() {
         "{}",
         rows[3]
     );
+
+    // The idle property's records went, with its directory; the rest stay.
+    assert!(!r.join("bin/plain").exists());
+    assert!(r.join("bin/guest/stderr.log").exists());
+    assert!(r.join("bin/done/id").exists());
+    // Its failure is listed; its slow input is not.
+    let failed = summary.split("inputs that failed").nth(1).expect(&summary);
+    assert!(
+        failed.contains("bin/killed/artifacts/crash-1\n"),
+        "{summary}"
+    );
+    assert!(!failed.contains("slow-unit-"), "{summary}");
 }
 
 #[test]

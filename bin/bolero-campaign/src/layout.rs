@@ -22,6 +22,32 @@ pub fn slug(name: &str) -> String {
         .collect()
 }
 
+/// The property directories under a campaign root, as their keys
+/// (`<binary>/<test>`) and paths, sorted.  Dot directories are not
+/// properties'.
+pub fn property_dirs(root: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    use anyhow::Context;
+    let subdirs = |dir: &Path| -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() && !name.starts_with('.') {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    let mut dirs = Vec::new();
+    for binary in subdirs(root)? {
+        for test in subdirs(&root.join(&binary))? {
+            dirs.push((format!("{binary}/{test}"), root.join(&binary).join(&test)));
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
 /// One property's directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyDir(PathBuf);
