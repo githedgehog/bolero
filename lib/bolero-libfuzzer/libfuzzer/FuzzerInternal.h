@@ -106,6 +106,7 @@ private:
   void PrintStatusForNewUnit(const Unit &U, const char *Text);
   void CheckExitOnSrcPosOrItem();
   void NotifyBoleroObserver(int Event);
+  void BoleroPulse();
   bool BoleroPlateaued() const;
 
   static void StaticDeathCallback();
@@ -129,6 +130,8 @@ private:
   size_t BoleroLastEdgeRun = 0;
   size_t BoleroLastEdges = 0;
   bool BoleroStoppedOnPlateau = false;
+  // bolero: when the observer next hears that the run is still going.
+  std::chrono::system_clock::time_point BoleroNextPulse;
 
   bool HasMoreMallocsThanFrees = false;
   size_t NumberOfLeakDetectionAttempts = 0;

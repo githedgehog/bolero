@@ -4,7 +4,9 @@
 //!
 //! When a run ends, the engine publishes a [`bolero_engine::report::Report`]:
 //! a warning on stderr if coverage had not stopped growing, and the full
-//! report as JSON in the file `BOLERO_REPORT` names, if set.
+//! report as JSON in the file `BOLERO_REPORT` names, if set.  While the run goes
+//! on, it rewrites that file about once a second with a report on the run so
+//! far, marked as not final.
 
 #[doc(hidden)]
 #[cfg(any(test, all(feature = "lib", fuzzing_libfuzzer)))]
@@ -94,22 +96,19 @@ pub mod fuzzer {
         let Some(recorder) = recorder.as_mut() else {
             return;
         };
+        let totals = || Totals {
+            budget: stats.budget(),
+            generated: GENERATED.load(atomic::Ordering::Relaxed),
+            valid: VALID.load(atomic::Ordering::Relaxed),
+            slowest_input_secs: Some(stats.slowest_unit_secs),
+            plateau: stats.plateau_rule(),
+            stopped_on_plateau: stats.stopped_on_plateau(),
+        };
         match event {
             Event::Inited => recorder.start(&stats.snapshot()),
             Event::New | Event::Reduce => recorder.progress(&stats.snapshot()),
-            Event::Done => recorder
-                .finish(
-                    &stats.snapshot(),
-                    Totals {
-                        budget: stats.budget(),
-                        generated: GENERATED.load(atomic::Ordering::Relaxed),
-                        valid: VALID.load(atomic::Ordering::Relaxed),
-                        slowest_input_secs: Some(stats.slowest_unit_secs),
-                        plateau: stats.plateau_rule(),
-                        stopped_on_plateau: stats.stopped_on_plateau(),
-                    },
-                )
-                .publish(),
+            Event::Pulse => recorder.checkpoint(&stats.snapshot(), totals()).publish(),
+            Event::Done => recorder.finish(&stats.snapshot(), totals()).publish(),
         }
     }
 

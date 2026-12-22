@@ -2,9 +2,11 @@
 //!
 //! The patched libFuzzer (see `bolero-fixes.patch`) calls an observer with a
 //! [`Stats`] at three moments: once the seed corpus has been replayed
-//! (`INITED`), whenever an input adds coverage (`NEW`, `REDUCE`), and when the
-//! fuzzing loop ends (`DONE`).  This maps those onto a
-//! [`Recorder`](bolero_engine::report::Recorder)'s start, progress and finish.
+//! (`INITED`), whenever an input adds coverage (`NEW`, `REDUCE`), at most once
+//! a second while the run goes on (`PULSE`, during the seed corpus too), and
+//! when the fuzzing loop ends (`DONE`).  This maps those onto a
+//! [`Recorder`](bolero_engine::report::Recorder)'s start, progress, checkpoint
+//! and finish.
 
 use bolero_engine::report::{Budget, PlateauRule, Snapshot};
 
@@ -80,6 +82,7 @@ pub enum Event {
     New,
     Reduce,
     Done,
+    Pulse,
 }
 
 impl Event {
@@ -89,6 +92,7 @@ impl Event {
             1 => Self::New,
             2 => Self::Reduce,
             3 => Self::Done,
+            4 => Self::Pulse,
             _ => return None,
         })
     }
@@ -150,7 +154,7 @@ mod tests {
 
     #[test]
     fn events_match_the_patch() {
-        let events: Vec<_> = (0..5).map(Event::from_raw).collect();
+        let events: Vec<_> = (0..6).map(Event::from_raw).collect();
         assert_eq!(
             events,
             [
@@ -158,6 +162,7 @@ mod tests {
                 Some(Event::New),
                 Some(Event::Reduce),
                 Some(Event::Done),
+                Some(Event::Pulse),
                 None
             ]
         );

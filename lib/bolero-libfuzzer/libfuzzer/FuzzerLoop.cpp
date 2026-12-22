@@ -73,6 +73,7 @@ enum BoleroLibFuzzerEvent {
   kBoleroNew = 1,    // an input added coverage
   kBoleroReduce = 2, // an input replaced a larger one with the same coverage
   kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
+  kBoleroPulse = 4,  // the run is still going; at most once a second
 };
 static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 
@@ -97,6 +98,20 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
   S.PlateauMinRuns = Options.PlateauMinRuns;
   S.StoppedOnPlateau = BoleroStoppedOnPlateau;
   BoleroObserver(Event, &S);
+}
+
+// bolero: a run killed before it ends (a test harness's timeout, say) still
+// leaves a recent report.  The observer runs on the fuzzing thread between
+// inputs, so its own code adds no coverage: the counters are reset before each
+// input runs.  A thread of its own would add edges mid-input.
+void Fuzzer::BoleroPulse() {
+  if (!BoleroObserver)
+    return;
+  auto Now = system_clock::now();
+  if (Now < BoleroNextPulse)
+    return;
+  BoleroNextPulse = Now + seconds(1);
+  NotifyBoleroObserver(kBoleroPulse);
 }
 
 // bolero: edge coverage has not grown for -plateau_doublings doublings of the
@@ -906,6 +921,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
       CheckExitOnSrcPosOrItem();
       TryDetectingAMemoryLeak(U.data(), U.size(),
                               /*DuringInitialCorpusExecution*/ true);
+      BoleroPulse();
     }
   }
 
@@ -983,6 +999,7 @@ void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
 
     // Perform several mutations and runs.
     MutateAndTestOne();
+    BoleroPulse();
 
     PurgeAllocator();
   }

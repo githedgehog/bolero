@@ -11,6 +11,12 @@
 //! a [`Report`], which [`Report::publish`] prints a warning for, if the run
 //! warrants one, and writes as JSON to the file named by [`REPORT_ENV`].
 //!
+//! A run can be killed before it ends: by a test harness's timeout, or by a
+//! crash.  So an engine also publishes a [`Recorder::checkpoint`] every so
+//! often, a report on the run so far with `final` false, which the final report
+//! replaces.  Each write replaces the file whole, so a reader never sees half of
+//! one.
+//!
 //! Engines that cannot watch progress from inside the test process (AFL and
 //! honggfuzz keep their counters in a separate fuzzer process) simply never
 //! create a recorder, and so publish nothing.  Tooling reads a missing report
@@ -186,6 +192,27 @@ impl Recorder {
         }
     }
 
+    /// A report on the run so far, which leaves the recorder as it was.  Before
+    /// [`start`](Self::start) the run is still replaying its seed corpus: the
+    /// report starts at `now` and says it is `seeding`.
+    pub fn checkpoint(&self, now: &Snapshot, totals: Totals) -> Report {
+        let mut trajectory = self.trajectory.clone();
+        if trajectory.last() != Some(&Point::from(now)) {
+            trajectory.push(now.into());
+        }
+        let mut report = Report::new(
+            self.engine,
+            self.target.clone(),
+            self.start.unwrap_or(*now),
+            *now,
+            trajectory,
+            totals,
+        );
+        report.is_final = false;
+        report.seeding = self.start.is_none();
+        report
+    }
+
     /// The run is over.  A recorder that was never started treats the end as
     /// the start, so a report is still produced.
     pub fn finish(&mut self, end: &Snapshot, totals: Totals) -> Report {
@@ -251,7 +278,14 @@ pub struct Report {
     pub totals: Totals,
     pub last_edge_gain: Option<Gain>,
     pub last_feature_gain: Option<Gain>,
+    /// The verdict on the run so far, for a report that is not final.
     pub verdict: Verdict,
+    /// The run ended and this is its last report.  A report that is not final
+    /// is the last one a run published before it was killed or crashed, or one
+    /// from a run that is still going.
+    pub is_final: bool,
+    /// The run was still replaying its seed corpus.
+    pub seeding: bool,
 }
 
 impl Report {
@@ -283,6 +317,8 @@ impl Report {
             last_edge_gain,
             last_feature_gain,
             verdict,
+            is_final: true,
+            seeding: false,
         }
     }
 
@@ -359,22 +395,35 @@ impl Report {
         }
     }
 
-    /// Prints the warning, if any, and writes the report to the file named by
-    /// [`REPORT_ENV`], if set.  A report is a diagnostic: failing to write one
-    /// warns and carries on.
+    /// Prints the warning, if any and the report is final, and writes the
+    /// report to the file named by [`REPORT_ENV`], if set.  A report is a
+    /// diagnostic: failing to write one warns and carries on.
     pub fn publish(&self) {
-        if let Some(warning) = self.warning() {
-            eprintln!("{warning}");
+        if self.is_final {
+            if let Some(warning) = self.warning() {
+                eprintln!("{warning}");
+            }
         }
         let Some(path) = std::env::var_os(REPORT_ENV) else {
             return;
         };
-        if let Err(error) = std::fs::write(&path, self.to_json() + "\n") {
+        let path = std::path::Path::new(&path);
+        if let Err(error) = self.write_to(path) {
             eprintln!(
                 "WARNING: bolero: could not write the report to {}: {error}",
-                std::path::Path::new(&path).display()
+                path.display()
             );
         }
+    }
+
+    /// Writes the report to `path` through a sibling file renamed over it, so
+    /// that a reader, or a run killed mid-write, never leaves half a report.
+    pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(".partial");
+        let partial = std::path::PathBuf::from(partial);
+        std::fs::write(&partial, self.to_json() + "\n")?;
+        std::fs::rename(&partial, path)
     }
 
     /// The report as one JSON object.
@@ -390,10 +439,15 @@ impl Report {
     }
 
     fn write_json(&self, out: &mut String) -> fmt::Result {
-        write!(out, "{{\"schema\":2,\"engine\":")?;
+        write!(out, "{{\"schema\":3,\"engine\":")?;
         write_json_str(out, self.engine)?;
         write!(out, ",\"target\":")?;
         write_json_str(out, &self.target)?;
+        write!(
+            out,
+            ",\"final\":{},\"seeding\":{}",
+            self.is_final, self.seeding
+        )?;
         let t = &self.totals;
         write!(
             out,
@@ -740,6 +794,66 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_judges_the_run_so_far_and_changes_nothing() {
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder.progress(&snap(1_000, 1, 60, 90));
+        let so_far = recorder.checkpoint(&snap(1_200, 2, 60, 90), totals());
+        assert!(!so_far.is_final);
+        assert!(!so_far.seeding);
+        assert_eq!(so_far.fuzz_runs(), 1_200);
+        assert_eq!(so_far.verdict, Verdict::Discovering);
+        assert_eq!(so_far.trajectory.len(), 3);
+        assert!(so_far
+            .to_json()
+            .contains(r#""final":false,"seeding":false"#));
+        // The checkpoint's end point is not kept: the final report has the
+        // curve it would have had without one.
+        let end = recorder.finish(&snap(10_000, 60, 60, 90), totals());
+        assert!(end.is_final);
+        assert_eq!(end.verdict, Verdict::Plateaued);
+        let runs: Vec<_> = end.trajectory.iter().map(|p| p.runs).collect();
+        assert_eq!(runs, [0, 1_000, 10_000]);
+    }
+
+    #[test]
+    fn a_checkpoint_before_the_start_is_seeding() {
+        let recorder = Recorder::new("test", "crate::prop".into());
+        let seeding = recorder.checkpoint(&snap(500, 3, 40, 70), totals());
+        assert!(seeding.seeding);
+        assert!(!seeding.is_final);
+        assert_eq!(seeding.fuzz_runs(), 0);
+        assert_eq!(seeding.verdict, Verdict::Inconclusive);
+        assert_eq!(seeding.start.runs, 500);
+    }
+
+    #[test]
+    fn a_report_replaces_the_last_one_whole() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder
+            .checkpoint(&snap(100, 1, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":false"#));
+        recorder
+            .finish(&snap(10_000, 60, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":true"#));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn json_shape() {
         let mut r = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
         r.target = "a\"b\\c\n".into();
@@ -748,7 +862,7 @@ mod tests {
         let json = r.to_json();
         assert!(
             json.starts_with(
-                r#"{"schema":2,"engine":"test","target":"a\"b\\c\u000a","verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
+                r#"{"schema":3,"engine":"test","target":"a\"b\\c\u000a","final":true,"seeding":false,"verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
             ),
             "{json}"
         );
