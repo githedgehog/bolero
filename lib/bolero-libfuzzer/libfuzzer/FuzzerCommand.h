@@ -135,42 +135,69 @@ public:
   // Sets whether to redirect the command's stderr to its stdout.
   void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
 
-  // Returns a string representation of the command.  On many systems this will
-  // be the equivalent command line.
+  // bolero runs libFuzzer inside a test and hands it its flags in
+  // BOLERO_LIBFUZZER_ARGS rather than in argv, so a relaunch (a merge's inner
+  // process, a -fork job) is the test binary with those flags in its
+  // environment.  A libtest-harnessed target also names its test, and runs
+  // only that one.
+
+  // The relaunched program's arguments: the binary, then for a
+  // libtest-harnessed target the test to run alone.
+  std::vector<std::string> programArguments() const {
+    std::vector<std::string> Argv;
+    if (Args.empty())
+      return Argv;
+    Argv.push_back(Args[0]);
+    if (const char *TestName = harnessedTestName()) {
+      Argv.insert(Argv.end(), {TestName, "--exact", "--nocapture", "--quiet",
+                               "--test-threads", "1"});
+    }
+    return Argv;
+  }
+
+  // The variables the relaunched program needs on top of this process's
+  // environment.
+  std::vector<std::pair<std::string, std::string>> programEnvironment() const {
+    std::vector<std::pair<std::string, std::string>> Env;
+    if (const char *TestName = harnessedTestName()) {
+      Env.push_back({"BOLERO_LIBTEST_HARNESS", "1"});
+      Env.push_back({"BOLERO_TEST_NAME", TestName});
+    }
+    std::string Flags;
+    for (size_t i = 1; i < Args.size(); ++i) {
+      if (i > 1)
+        Flags += " ";
+      Flags += Args[i];
+    }
+    Env.push_back({"BOLERO_LIBFUZZER_ARGS", Flags});
+    return Env;
+  }
+
+  // Returns a string representation of the command, for logs: the equivalent
+  // shell command line.  On Linux, ExecuteCommand spawns the program directly
+  // from programArguments() and programEnvironment(), without a shell.
   std::string toString() const {
     std::stringstream SS;
-    auto test_name = std::getenv("BOLERO_TEST_NAME");
-    auto libtest_harness = std::getenv("BOLERO_LIBTEST_HARNESS");
-    auto args = getArguments();
-
     SS << "env";
-
-    if (libtest_harness) {
-      SS << " BOLERO_LIBTEST_HARNESS=1 BOLERO_TEST_NAME=\"" << test_name << "\"";
-    }
-
-    SS << " BOLERO_LIBFUZZER_ARGS=\"";
-    if (args.size() > 1)
-      SS << args[1];
-    for (unsigned i = 2; i < args.size(); ++i)
-      SS << " " << args[i];
-    SS << "\"";
-
-    SS << " " << args[0];
-
-    if (libtest_harness) {
-      SS << " " << test_name << " --exact --nocapture --quiet --test-threads 1";
-    }
-
+    for (auto &Var : programEnvironment())
+      SS << " " << Var.first << "=\"" << Var.second << "\"";
+    for (auto &Arg : programArguments())
+      SS << " " << Arg;
     if (hasOutputFile())
       SS << " >" << getOutputFile();
     if (isOutAndErrCombined())
       SS << " 2>&1";
-
     return SS.str();
   }
 
 private:
+  // The test a libtest-harnessed target relaunches, or null.
+  static const char *harnessedTestName() {
+    if (!std::getenv("BOLERO_LIBTEST_HARNESS"))
+      return nullptr;
+    return std::getenv("BOLERO_TEST_NAME");
+  }
+
   Command(Command &&Other) = delete;
   Command &operator=(Command &&Other) = delete;
 
