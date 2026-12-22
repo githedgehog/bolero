@@ -13,7 +13,9 @@
 //! Each test's output stays in its directory's logs; `run` prints a line per
 //! test, and exits 1 if any failed.  A test still running when its longest
 //! possible budget, the merge's time and [`SLACK`] have passed is killed with
-//! its processes.  So is every test on SIGINT or SIGTERM.
+//! its processes.  So is every test on SIGINT, SIGTERM or SIGHUP: each gets
+//! SIGTERM, which its wrapper passes on to a merge in progress, and SIGKILL
+//! [`process::GRACE`] later.
 
 use crate::{
     config::{self, Config},
@@ -28,10 +30,7 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -41,12 +40,6 @@ const USAGE: &str =
 /// Seconds past a test's budget and merge before it is killed: for seed
 /// replay, which libFuzzer's time limit does not cover, and start-up.
 pub const SLACK: u64 = 600;
-
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -110,10 +103,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
 
     let limit = Duration::from_secs(config.longest() + config.merge_seconds + SLACK);
     let exe = std::env::current_exe().context("finding this tool's own path")?;
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only stores to an atomic.
-        unsafe { libc::signal(signal, on_signal as *const () as libc::sighandler_t) };
-    }
+    process::catch_stop_signals();
 
     let total = tests.len();
     let queue = Mutex::new(tests.into_iter());
@@ -122,7 +112,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(total) {
             scope.spawn(|| loop {
-                if STOP.load(Ordering::Relaxed) {
+                if process::stop_signal().is_some() {
                     return;
                 }
                 let Some(test) = queue.lock().unwrap().next() else {
@@ -174,8 +164,8 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         "summarise it with: bolero-campaign stats {}",
         root.display()
     );
-    if STOP.load(Ordering::Relaxed) {
-        return Ok(130);
+    if let Some(signal) = process::stop_signal() {
+        return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(if passed == total { 0 } else { 1 })
 }
@@ -204,11 +194,11 @@ fn run_one(
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     let start = Instant::now();
-    let status = process::run_limited(cmd, limit, &STOP)?;
+    let status = process::run_limited(cmd, limit)?;
     let outcome = match status {
         Some(s) if s.success() => Outcome::Pass,
         Some(s) => Outcome::Fail(process::exit_code(s)),
-        None if STOP.load(Ordering::Relaxed) => Outcome::Stopped,
+        None if process::stop_signal().is_some() => Outcome::Stopped,
         None => Outcome::Timeout,
     };
     Ok((outcome, start.elapsed()))

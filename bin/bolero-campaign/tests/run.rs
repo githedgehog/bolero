@@ -169,3 +169,95 @@ fn run_fuzzes_a_binary_without_a_harness_as_one_property() {
     assert_eq!(record["runner"], "no-harness");
     assert_eq!(record["exit"]["code"], 0);
 }
+
+/// A libtest binary of one property whose merge (`-merge=1`) never ends: it
+/// starts a process of its own, as libFuzzer's merge relaunches the test
+/// binary, notes its pid, and waits.
+const HANGING_MERGE: &str = r#"#!/bin/sh
+set -eu
+case "$*" in
+"--list --format terse")
+    printf 'm::slow_merge: test\n'
+    exit 0
+    ;;
+esac
+set -- $BOLERO_LIBFUZZER_ARGS
+for last; do :; done
+case " $BOLERO_LIBFUZZER_ARGS " in
+*" -merge=1 "*)
+    sleep 600 &
+    echo $! > "$HANGING_MERGE_PID"
+    wait
+    ;;
+esac
+echo a > "$last/a"
+echo '{"final":true}' > "$BOLERO_REPORT"
+"#;
+
+/// A campaign stopped while a property's merge runs stops the merge too,
+/// though the merge has a process group of its own: `run` sends the wrapper
+/// SIGTERM, and the wrapper kills the merge's group before it exits.
+#[test]
+fn a_stopped_run_stops_a_merge_in_progress() {
+    use std::time::{Duration, Instant};
+    let bin = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let path = bin.path().join("slow");
+    fs::write(&path, HANGING_MERGE).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let pid_file = bin.path().join("merge.pid");
+    let run = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .arg("run")
+        .arg(r)
+        .arg("--")
+        .arg(&path)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HANGING_MERGE_PID", &pid_file)
+        .env("BOLERO_CAMPAIGN_SECONDS", "5")
+        .env("BOLERO_CAMPAIGN_MERGE_SECONDS", "600")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !pid_file.exists() || fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no merge started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let merge: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    unsafe { libc::kill(run.id() as i32, libc::SIGINT) };
+    let out = run.wait_with_output().unwrap();
+    // Well inside the grace before SIGKILL: the wrapper acted on SIGTERM.
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("STOPPED ["), "{stdout}");
+
+    // The merge's process is gone (or a zombie of init's, briefly).
+    std::thread::sleep(Duration::from_millis(200));
+    let state = fs::read_to_string(format!("/proc/{merge}/stat")).unwrap_or_default();
+    assert!(state.is_empty() || state.contains(") Z "), "{state}");
+    let dir = r.join("slow/m__slow_merge");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("record.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["merge"],
+        serde_json::json!({"outcome": "kept", "reason": "the merge was stopped by signal 15"})
+    );
+    // The corpus the merge would have replaced is kept.
+    assert!(dir.join("corpus/a").exists());
+    assert!(!dir.join("corpus.merged").exists());
+}

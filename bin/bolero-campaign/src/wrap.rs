@@ -14,6 +14,13 @@
 //!    its coverage, so a corpus carried from campaign to campaign does not
 //!    only grow;
 //! 5. exits as the command did.
+//!
+//! SIGINT, SIGTERM or SIGHUP stop the wrapper after it has written its
+//! record: a merge in progress is killed, with the processes it started, and
+//! one not yet started does not start.  The wrapper then exits with 128 and
+//! the signal's number.  The command itself gets such a signal from its
+//! sender directly, sharing the wrapper's process group; a merge, in a group
+//! of its own, would not, and would outlive a wrapper that died of it.
 
 use crate::{
     budget::Budget,
@@ -28,6 +35,7 @@ use anyhow::{Context, Result};
 use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
+    process::catch_stop_signals();
     let config = Config::from_env()?;
     let runner = runner::detect(|name| std::env::var(name).ok())?;
     let property = runner.property();
@@ -80,8 +88,13 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     });
     record.write(&dir)?;
 
-    // Only a passing property that fuzzed has a corpus worth merging.
-    if status.success() && config.merge_seconds > 0 && count_files(&dir.corpus())? > 0 {
+    // Only a passing property that fuzzed has a corpus worth merging, and
+    // only if the wrapper is not being stopped.
+    if status.success()
+        && process::stop_signal().is_none()
+        && config.merge_seconds > 0
+        && count_files(&dir.corpus())? > 0
+    {
         let limit = Duration::from_secs(config.merge_seconds);
         let merge = engine
             .minimize(&dir, command, runner.as_ref(), limit)
@@ -97,6 +110,9 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         }
         record.merge = Some(merge);
         record.write(&dir)?;
+    }
+    if let Some(signal) = process::stop_signal() {
+        return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(process::exit_code(status))
 }

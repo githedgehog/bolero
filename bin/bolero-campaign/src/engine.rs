@@ -114,7 +114,12 @@ impl Engine for LibFuzzer {
             // must not empty it.
             let kept = |reason: String| Ok(Merge::Kept { reason });
             match status {
-                None => return kept(format!("the merge ran out of its {}s", limit.as_secs())),
+                None => {
+                    return kept(match process::stop_signal() {
+                        Some(signal) => format!("the merge was stopped by signal {signal}"),
+                        None => format!("the merge ran out of its {}s", limit.as_secs()),
+                    })
+                }
                 Some(s) if !s.success() => {
                     return kept(format!("the merge exited with {}", process::exit_code(s)))
                 }

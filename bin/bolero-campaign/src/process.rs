@@ -9,10 +9,36 @@ use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicI32, Ordering},
     thread,
     time::{Duration, Instant},
 };
+
+/// The signal that asked this process to stop, 0 for none yet.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop(signal: libc::c_int) {
+    STOP_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+/// Notes SIGINT, SIGTERM and SIGHUP in [`stop_signal`] rather than dying of
+/// them, so that this process can stop what it started first: the commands
+/// [`run_logged`] and [`run_limited`] run, in process groups of their own,
+/// which a signal to this process's group does not reach.
+pub fn catch_stop_signals() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(signal, on_stop as *const () as libc::sighandler_t) };
+    }
+}
+
+/// The signal [`catch_stop_signals`] caught, if one has.
+pub fn stop_signal() -> Option<i32> {
+    match STOP_SIGNAL.load(Ordering::Relaxed) {
+        0 => None,
+        signal => Some(signal),
+    }
+}
 
 /// A `Command` for `argv`.
 pub fn command(argv: &[OsString]) -> Result<Command> {
@@ -87,12 +113,12 @@ fn tee(
     })
 }
 
-/// Runs `cmd` with its stdout and stderr in `log`, for at most `limit`.
-/// `None` if it ran out of time.
+/// Runs `cmd` with its stdout and stderr in `log`, for at most `limit` and
+/// until a [`stop_signal`].  `None` if it ran out of time or was stopped.
 ///
 /// The command runs in a process group of its own, and the whole group is
-/// killed at the limit: libFuzzer's merge relaunches the test binary, and the
-/// relaunch must not outlive it.
+/// killed at the limit or the signal: libFuzzer's merge relaunches the test
+/// binary, and the relaunch must not outlive it.
 pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Option<ExitStatus>> {
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let mut child = cmd
@@ -102,45 +128,74 @@ pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Optio
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    wait_until(&mut child, Instant::now() + limit)
+    wait_or_stop(&mut child, Instant::now() + limit, Duration::ZERO)
 }
 
+/// How long [`run_limited`] gives a command between SIGTERM and SIGKILL.
+pub const GRACE: Duration = Duration::from_secs(10);
+
 /// Runs `cmd` in a process group of its own, as [`run_logged`] does, for at
-/// most `limit` or until `stop` is set, leaving its stdio as `cmd` has it.
-/// `None` if it ran out of time or was stopped.
-pub fn run_limited(
-    mut cmd: Command,
-    limit: Duration,
-    stop: &AtomicBool,
-) -> Result<Option<ExitStatus>> {
+/// most `limit` and until a [`stop_signal`], leaving its stdio as `cmd` has
+/// it.  `None` if it ran out of time or was stopped.
+///
+/// The group gets SIGTERM first, and SIGKILL after [`GRACE`]: the command
+/// may be a wrapper with a group of its own to stop (`wrap`'s merge), which
+/// SIGKILL would leave running.
+pub fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<ExitStatus>> {
     let mut child = cmd
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    wait_or_stop(&mut child, Instant::now() + limit, Some(stop))
+    wait_or_stop(&mut child, Instant::now() + limit, GRACE)
 }
 
-fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>> {
-    wait_or_stop(child, deadline, None)
-}
-
+/// Waits for `child`, the leader of its process group, until `deadline` or a
+/// [`stop_signal`]; then stops the group, with SIGTERM and `grace` to act on
+/// it if `grace` is not zero, and SIGKILL.
 fn wait_or_stop(
     child: &mut Child,
     deadline: Instant,
-    stop: Option<&AtomicBool>,
+    grace: Duration,
 ) -> Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if Instant::now() >= deadline || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            // SAFETY: kill(2) with a negative pid signals that process group;
-            // the child leads it (process_group(0)).
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            child.wait()?;
-            return Ok(None);
+        if Instant::now() >= deadline || stop_signal().is_some() {
+            break;
         }
         thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: kill(2) with a negative pid signals that process group; the
+    // child leads it (process_group(0)), and stays unreaped until the
+    // SIGKILL, so the group's id cannot be another's yet.
+    let group = -(child.id() as i32);
+    if !grace.is_zero() {
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let until = Instant::now() + grace;
+        while Instant::now() < until && !exited(child) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // The leader may be gone and others in its group not.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    child.wait()?;
+    Ok(None)
+}
+
+/// Whether `child` has exited, without reaping it.
+fn exited(child: &Child) -> bool {
+    // SAFETY: waitid(2) with WNOWAIT only reads the child's state into
+    // `info`, a zeroed siginfo_t it owns.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() != 0
     }
 }
 
