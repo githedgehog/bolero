@@ -141,10 +141,20 @@ impl Engine for LibFuzzer {
 }
 
 /// libFuzzer's outer merge process prints this once the merged corpus is
-/// complete.
+/// complete.  A runner that relays the process's output may tag each line
+/// (n-vm relays a VM guest's stderr as `[guest.err] ...`), so bracketed tags
+/// before it count for nothing.
 fn merge_succeeded(log: &str) -> bool {
-    log.lines()
-        .any(|l| l.starts_with("MERGE-OUTER: successful"))
+    log.lines().any(|line| {
+        let mut rest = line;
+        while let Some(tagged) = rest.strip_prefix('[') {
+            match tagged.split_once("] ") {
+                Some((_, after)) => rest = after,
+                None => break,
+            }
+        }
+        rest.starts_with("MERGE-OUTER: successful")
+    })
 }
 
 fn remove_dir_if_present(path: &Path) -> Result<()> {
@@ -241,5 +251,10 @@ mod tests {
         ));
         assert!(!merge_succeeded("MERGE-INNER: successful\n"));
         assert!(!merge_succeeded("  MERGE-OUTER: successful\n"));
+        assert!(merge_succeeded(
+            "[guest.err] MERGE-OUTER: attempt 1\n[guest.err] MERGE-OUTER: successful in 1 attempt(s)\n"
+        ));
+        assert!(!merge_succeeded("[guest.err] MERGE-OUTER: attempt 1\n"));
+        assert!(!merge_succeeded("[guest.err MERGE-OUTER: successful\n"));
     }
 }
