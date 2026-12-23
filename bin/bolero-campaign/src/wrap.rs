@@ -35,9 +35,10 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs,
-    os::unix::process::ExitStatusExt,
+    os::unix::{ffi::OsStrExt, process::ExitStatusExt},
+    path::Path,
     time::{Duration, SystemTime},
 };
 
@@ -169,17 +170,33 @@ pub fn main(command: &[OsString]) -> Result<u8> {
 /// some), which would leave its time as it was.
 fn settled_artifact_times(dir: &PropertyDir) -> Result<BTreeMap<String, SystemTime>> {
     const TICK: Duration = Duration::from_secs(2);
+    let now = SystemTime::now();
     for (name, time) in artifact_times(dir)? {
-        if time.elapsed().is_ok_and(|age| age < TICK) {
-            let path = dir.artifacts().join(name);
-            fs::File::options()
-                .append(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(time - TICK))
-                .with_context(|| format!("setting the time of {}", path.display()))?;
+        // One from the future may come from another machine's clock.
+        if now.duration_since(time).map_or(true, |age| age < TICK) {
+            // A file that is not ours keeps its time.  At worst the run fails
+            // on it again within the same tick, and is `failed` but no finding.
+            let _ = set_modified(&dir.artifacts().join(name), now - TICK);
         }
     }
     artifact_times(dir)
+}
+
+/// Sets a file's modification time by its path, which takes owning it, but not
+/// being allowed to write to it as `File::set_modified` does.
+fn set_modified(path: &Path, time: SystemTime) -> Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH)?;
+    // SAFETY: a zeroed timespec is a valid one, and both are filled in below.
+    let mut times: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+    times[0].tv_nsec = libc::UTIME_OMIT;
+    times[1].tv_sec = since.as_secs().try_into()?;
+    times[1].tv_nsec = since.subsec_nanos().into();
+    // SAFETY: utimensat(2) only reads the path and the two times.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// The inputs that failed, and when each was last written.

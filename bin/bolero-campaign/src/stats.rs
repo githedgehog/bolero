@@ -170,9 +170,12 @@ impl Row {
 
     fn news(&self) -> News {
         let passed = self.exit.is_some_and(Exit::passed);
+        // Only a final report tells: a run that lost its report may have done
+        // no more than replay its corpus.
+        let fuzzed = self.source == Source::Report && self.counters.fuzz_execs > Some(0);
         if self.earlier {
             News::Seen
-        } else if !self.failing.is_empty() || passed && self.counters.fuzz_execs != Some(0) {
+        } else if !self.failing.is_empty() || passed && fuzzed {
             News::Result
         } else if passed {
             News::Seen
@@ -436,8 +439,8 @@ pub enum News {
     /// This campaign fuzzed the property to the end, or found an input that
     /// fails.
     Result,
-    /// The property has run before, or only replayed its corpus: it is not
-    /// new, but nothing says that an earlier finding is gone.
+    /// The property has run before, or passed without a report that says it
+    /// fuzzed: it is not new, but nothing says that an earlier finding is gone.
     Seen,
     /// It was stopped, or failed without an input to show for it.
     None,

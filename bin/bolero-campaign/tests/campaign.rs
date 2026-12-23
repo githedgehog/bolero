@@ -197,6 +197,13 @@ fn replay_adds_the_kept_corpus() {
         old.to_str().unwrap()
     );
 
+    // As has one that has since been started anew, with nothing in it.
+    fs::create_dir(&corpus).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        old.to_str().unwrap()
+    );
+
     // Without a corpus for the test, or without a root, it runs unchanged.
     env[1] = ("NEXTEST_TEST_NAME", "m::b");
     assert_eq!(tool(&show, &env).stdout, b"");

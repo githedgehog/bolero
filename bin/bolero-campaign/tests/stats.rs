@@ -339,7 +339,7 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
     fs::write(r.join(".started"), "now\n").unwrap();
     fs::write(
         r.join(".tests"),
-        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\nb/stopped\nb/replayed\nb/broken\n",
+        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\nb/stopped\nb/replayed\nb/broken\nb/silent\nb/garbled\n",
     )
     .unwrap();
     property(
@@ -353,6 +353,8 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
 {"binary":"b","test":"stopped","classes":["finding"]}
 {"binary":"b","test":"replayed","classes":["finding"]}
 {"binary":"b","test":"broken","classes":[]}
+{"binary":"b","test":"silent","classes":["finding"]}
+{"binary":"b","test":"garbled","classes":["finding"]}
 {"binary":"b","test":"deleted","classes":[]}
 "#,
         )],
@@ -409,6 +411,18 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
             ),
         ],
     );
+    // Passed, but nothing says that they fuzzed.
+    let passed = |test| record("now", test, 0, &[]);
+    property(
+        r,
+        "b/silent",
+        &[("corpus/input", "x"), ("record.json", &passed("silent"))],
+    );
+    property(
+        r,
+        "b/garbled",
+        &[("report.json", "{"), ("record.json", &passed("garbled"))],
+    );
     // By a list that misses a test that ran, it would forget what it should not.
     let tests = fs::read_to_string(r.join(".tests")).unwrap();
     fs::write(r.join(".tests"), tests.replace("b/ran\n", "")).unwrap();
@@ -441,9 +455,11 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
         kept,
         [
             ("broken", true),
+            ("garbled", true),
             ("hung", true),
             ("ran", false),
             ("replayed", true),
+            ("silent", true),
             ("stopped", true),
             ("unreached", true),
         ]

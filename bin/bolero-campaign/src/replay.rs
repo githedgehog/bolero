@@ -21,7 +21,6 @@
 //! How much of a corpus bolero replays is `BOLERO_CORPUS_REPLAY`'s business.
 
 use crate::{
-    engine::count_files,
     layout::PropertyDir,
     list::{self, Harness, Test},
     process,
@@ -144,7 +143,13 @@ fn command(test: &Test, corpus: Option<&Path>) -> Command {
     cmd
 }
 
-/// How many inputs a corpus holds, for the record.
-fn inputs(corpus: &Path) -> u64 {
-    count_files(corpus).unwrap_or(0)
+/// How many inputs bolero replays from a corpus: the files in the directory
+/// itself, but for hidden ones.
+fn inputs(corpus: &Path) -> usize {
+    std::fs::read_dir(corpus).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.path().is_file() && !e.file_name().as_encoded_bytes().starts_with(b"."))
+            .count()
+    })
 }

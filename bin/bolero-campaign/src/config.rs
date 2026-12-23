@@ -26,6 +26,23 @@ pub const LIBFUZZER_FLAGS: &str = "BOLERO_CAMPAIGN_LIBFUZZER_FLAGS";
 /// properties do not interleave their output.
 pub const ECHO: &str = "BOLERO_CAMPAIGN_ECHO";
 
+/// libFuzzer flags that make a run something else than fuzzing one corpus in
+/// one process, or that override the arguments `wrap` puts after them.
+const NOT_FOR_CAMPAIGNS: [&str; 12] = [
+    "cleanse_crash",
+    "exact_artifact_path",
+    "fork",
+    "help",
+    "ignore_remaining_args",
+    "jobs",
+    "merge",
+    "merge_control_file",
+    "merge_inner",
+    "minimize_crash",
+    "set_cover_merge",
+    "workers",
+];
+
 const DEFAULT_MERGE_SECONDS: u64 = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,11 +121,9 @@ impl Config {
             if !flag.starts_with('-') {
                 bail!("{LIBFUZZER_FLAGS}: {flag:?} is not a flag");
             }
-            if ["-fork=", "-jobs=", "-workers=", "-merge="]
-                .iter()
-                .any(|f| flag.starts_with(f))
-            {
-                bail!("{LIBFUZZER_FLAGS}: {flag} is not for a campaign, which runs its tests in parallel and merges each corpus itself");
+            let name = flag.trim_start_matches('-').split('=').next();
+            if name.is_some_and(|name| NOT_FOR_CAMPAIGNS.contains(&name)) {
+                bail!("{LIBFUZZER_FLAGS}: {flag} is not for a campaign, which runs its tests in parallel, merges each corpus itself, and says where everything goes");
             }
         }
         Ok(Self {
@@ -195,7 +210,13 @@ mod tests {
             config(&vars).unwrap_err().to_string()
         };
         assert!(flags("-max_len=9 /corpus").contains("not a flag"));
-        assert!(flags("-fork=2").contains("not for a campaign"));
+        for flag in [
+            "-fork=2",
+            "-ignore_remaining_args=1",
+            "-max_len=9 -exact_artifact_path=/x",
+        ] {
+            assert!(flags(flag).contains("not for a campaign"), "{flag}");
+        }
         let factor = [
             (ROOT, "/c"),
             (SECONDS, "20"),

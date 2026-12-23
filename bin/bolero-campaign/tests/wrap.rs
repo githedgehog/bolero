@@ -266,4 +266,18 @@ fn a_finding_is_an_artifact_that_the_campaign_wrote() {
     assert_eq!(findings(&[("FAKE_EXIT", "101")]), serde_json::json!([]));
     start(r);
     assert_eq!(findings(&crash("crash-2")), serde_json::json!(["crash-2"]));
+    // One that may not be written to, or whose clock runs ahead, is no
+    // obstacle to the next run.
+    let old = dir.join("artifacts/crash-1");
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .append(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+    start(r);
+    assert_eq!(findings(&[]), serde_json::json!([]));
+    assert!(fs::metadata(&old).unwrap().modified().unwrap() < ahead);
 }

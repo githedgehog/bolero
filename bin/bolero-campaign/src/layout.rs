@@ -4,7 +4,7 @@
 //! Tools that read a campaign (calibration, pruning, a CI cache) depend on
 //! this shape.
 
-use crate::record::Record;
+use crate::{engine::count_files, record::Record};
 use std::path::{Path, PathBuf};
 
 /// A binary or test name as one directory name: every byte outside
@@ -138,12 +138,12 @@ impl PropertyDir {
         self.0.join("corpus.old")
     }
 
-    /// The corpus there is, if any: [`Self::corpus`], or the old one that a
-    /// merge cut short has left aside.
+    /// The corpus there is, if one has inputs: [`Self::corpus`], or the old one
+    /// that a merge cut short has left aside, as `recover_corpus` chooses.
     pub fn kept_corpus(&self) -> Option<PathBuf> {
         [self.corpus(), self.corpus_old()]
             .into_iter()
-            .find(|dir| dir.is_dir())
+            .find(|dir| count_files(dir).is_ok_and(|n| n > 0))
     }
 
     /// Whether the directory, found under `key`, is certain to be a
@@ -162,7 +162,10 @@ impl PropertyDir {
                 continue;
             }
             for entry in std::fs::read_dir(&dir)? {
-                if !is_engines(&entry?.file_name().to_string_lossy()) {
+                let entry = entry?;
+                if !entry.file_type()?.is_file()
+                    || !is_engines(&entry.file_name().to_string_lossy())
+                {
                     return Ok(false);
                 }
                 inputs += 1;
@@ -229,12 +232,13 @@ impl PropertyDir {
 }
 
 /// Whether libFuzzer names files so: an input by its SHA-1, an artifact by what
-/// went wrong.
+/// went wrong and the input's SHA-1.
 fn is_engines(name: &str) -> bool {
-    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
-        || ["crash-", "leak-", "oom-", "slow-unit-", "timeout-"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+    let input = ["crash-", "leak-", "oom-", "slow-unit-", "timeout-"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    input.len() == 40 && input.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The files in an artifact directory that failed, sorted by name: all but

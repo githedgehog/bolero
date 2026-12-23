@@ -259,7 +259,9 @@ mod tests {
     #[test]
     fn what_goes_is_a_property_corpus_or_not() {
         let root = campaign(&["b/kept", "b/old"]);
-        let crash = root.path().join("b/crashed/artifacts/crash-1");
+        let crash = root
+            .path()
+            .join("b/crashed/artifacts/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709");
         fs::create_dir_all(crash.parent().unwrap()).unwrap();
         fs::write(&crash, "x").unwrap();
         let other = root.path().join("not/ours/id");
@@ -320,7 +322,9 @@ mod tests {
         let sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
         for file in [
             format!("c/cached/corpus/{sha1}"),
-            "c/crashed/artifacts/crash-1".into(),
+            format!("c/crashed/artifacts/crash-{sha1}"),
+            "c/report/artifacts/crash-report.txt".into(),
+            format!("c/reports/artifacts/crash-{sha1}/notes.txt"),
             "c/notes/artifacts/notes.txt".into(),
             "c/seeds/corpus/mine".into(),
             format!("c/both/corpus/{sha1}"),
@@ -333,6 +337,8 @@ mod tests {
         assert_eq!(prune(r).unwrap().dropped, ["c/cached", "c/crashed"]);
         assert!(r.join("c/notes/artifacts/notes.txt").exists());
         assert!(r.join("c/seeds/corpus/mine").exists());
+        assert!(r.join("c/report/artifacts/crash-report.txt").exists());
+        assert!(r.join("c/reports/artifacts").exists());
         assert!(r.join("c/both/artifacts/notes.txt").exists());
     }
 

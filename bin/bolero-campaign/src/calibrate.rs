@@ -7,8 +7,9 @@
 //! only if it passed in this campaign, or failed on an input, and otherwise
 //! keeps the one it has in `file`.  A run that was stopped, or failed for a
 //! reason of its own, says nothing of the input that an earlier one failed on;
-//! nor does one that passed but only replayed its corpus, which that input is
-//! not in.  Properties the campaign's test list no longer names lose theirs.
+//! nor does one that passed without a report that it fuzzed, since it may only
+//! have replayed its corpus, which that input is not in.  Properties the
+//! campaign's test list no longer names lose theirs.
 //!
 //! It refuses what `prune` does (see [`list::validated`]), changing nothing.
 
