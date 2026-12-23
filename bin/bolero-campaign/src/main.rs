@@ -39,6 +39,8 @@
 //!   keep them in `<root>/.tests`.
 //! - `prune <root>`: after a campaign, drop the directories of properties
 //!   `.tests` no longer names.
+//! - `calibrate <root> <file>`: after a campaign, bring the statistics that
+//!   later campaigns budget by up to date with it.
 //! - `replay -- <command>...`: run a property's test, as a test runner's
 //!   wrapper, with the corpus a campaign kept for it (from
 //!   `BOLERO_CAMPAIGN_REPLAY_ROOT`) as extra inputs.
@@ -47,6 +49,7 @@
 //!   corpus kept for it under `<root>`.
 
 mod budget;
+mod calibrate;
 mod campaign;
 mod config;
 mod engine;
@@ -70,6 +73,7 @@ const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
        bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...
        bolero-campaign prune <campaign root>
+       bolero-campaign calibrate <campaign root> <calibration file>
        bolero-campaign replay -- <command> [<arg>...]
        bolero-campaign replay <campaign root> [--jobs N] -- [<name>=]<test binary>...";
 
@@ -84,6 +88,7 @@ fn main() -> ExitCode {
         Some("stats") => stats::main(&args[1..]),
         Some("replay") => replay::main(&args[1..]),
         Some("list") => list::main(&args[1..]),
+        Some("calibrate") => calibrate::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
         Some("run") => run::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),

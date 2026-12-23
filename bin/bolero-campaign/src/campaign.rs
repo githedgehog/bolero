@@ -6,6 +6,9 @@
 //! list with it, and `wrap` puts it in each property's record.  What compares
 //! them does not depend on file times, which a restored cache rewrites and a
 //! coarse clock makes equal.
+//!
+//! A root has one campaign at a time: a second one that starts in it takes over
+//! what the first has yet to record.
 
 use anyhow::{bail, Context, Result};
 use std::{

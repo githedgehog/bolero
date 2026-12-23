@@ -206,6 +206,14 @@ fn record(campaign: &str, test: &str, exit: i32, before: &[&str]) -> String {
     .to_string()
 }
 
+/// [`record`], of a run that wrote the artifacts `findings`.
+fn found(campaign: &str, test: &str, exit: i32, before: &[&str], findings: &[&str]) -> String {
+    let mut r: serde_json::Value =
+        serde_json::from_str(&record(campaign, test, exit, before)).unwrap();
+    r["findings"] = serde_json::json!(findings);
+    r.to_string()
+}
+
 /// Which campaign a row is from, and whose finding an artifact is.
 #[test]
 fn only_this_campaigns_results_count() {
@@ -227,7 +235,13 @@ fn only_this_campaigns_results_count() {
     run("b/new", &record("now", "new", 77, &[]), &[crash]);
     run(
         "b/still",
-        &record("now", "still", 77, &["crash-1"]),
+        &found("now", "still", 77, &["crash-1"], &["crash-1"]),
+        &[crash],
+    );
+    // It failed, but not on the input that failed before.
+    run(
+        "b/setup",
+        &found("now", "setup", 101, &["crash-1"], &[]),
         &[crash],
     );
     run(
@@ -237,7 +251,7 @@ fn only_this_campaigns_results_count() {
     );
 
     let (summary, rows) = stats(r);
-    assert!(summary.starts_with("3 properties fuzzed\n"), "{summary}");
+    assert!(summary.starts_with("4 properties fuzzed\n"), "{summary}");
     assert!(
         summary.contains("not reached this campaign: 1,"),
         "{summary}"
@@ -264,6 +278,7 @@ fn only_this_campaigns_results_count() {
         [
             ("fixed", false, false),
             ("new", false, true),
+            ("setup", false, false),
             ("still", false, true),
             ("unreached", true, true),
         ]
@@ -288,6 +303,100 @@ fn a_test_that_failed_in_setup_is_not_lost() {
     assert!(summary.contains("exit code 101  b setup\n"), "{summary}");
     assert_eq!(rows[0]["classes"], serde_json::json!(["failed"]));
     assert!(r.join("b/setup/stderr.log").exists());
+}
+
+/// The wrapper writes its record first; a corpus may be from a cache.
+#[test]
+fn a_test_that_never_ended_did_not_fuzz_but_is_not_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let record = r#"{"schema":1,"binary":"b","test":"hung","exit":null}"#;
+    property(
+        r,
+        "b/hung",
+        &[("record.json", record), ("corpus/input", "x")],
+    );
+    let (summary, rows) = stats(r);
+    assert!(summary.starts_with("0 properties fuzzed\n"), "{summary}");
+    assert_eq!(rows[0]["classes"], serde_json::json!(["unfinished"]));
+}
+
+fn calibrate(root: &Path, file: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .args(["calibrate".as_ref(), root.as_os_str(), file.as_os_str()])
+        .output()
+        .unwrap()
+}
+
+/// A CI cache brings back the corpora and the calibration, not the records:
+/// a property that is not reached must not lose what is known of it.
+#[test]
+fn calibration_keeps_what_a_campaign_did_not_learn() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let file = r.join("calibration/all.jsonl");
+    let done = report(true, 20_010, 55);
+    fs::write(r.join(".started"), "now\n").unwrap();
+    fs::write(
+        r.join(".tests"),
+        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\n",
+    )
+    .unwrap();
+    property(
+        r,
+        "calibration",
+        &[(
+            "all.jsonl",
+            r#"{"binary":"b","test":"ran","classes":["finding"]}
+{"binary":"b","test":"unreached","classes":["finding"]}
+{"binary":"b","test":"hung","classes":["finding"]}
+{"binary":"b","test":"deleted","classes":[]}
+"#,
+        )],
+    );
+    let hung = |test: &str| {
+        serde_json::json!({"schema": 1, "campaign": "now", "binary": "b", "test": test}).to_string()
+    };
+    property(r, "b/unreached", &[("corpus/input", "x")]);
+    property(r, "b/hung", &[("record.json", &hung("hung"))]);
+    property(r, "b/fresh", &[("record.json", &hung("fresh"))]);
+
+    let before = fs::read_to_string(&file).unwrap();
+    let out = calibrate(r, &file);
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("no property ran"), "{error}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    property(
+        r,
+        "b/ran",
+        &[
+            ("report.json", &done),
+            ("record.json", &record("now", "ran", 0, &[])),
+        ],
+    );
+    let out = calibrate(r, &file);
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["test"].as_str().unwrap(),
+                row["classes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"finding".into()),
+            )
+        })
+        .collect();
+    // `fresh` never ran, so it stays new.
+    assert_eq!(kept, [("hung", true), ("ran", false), ("unreached", true)]);
 }
 
 /// One report that cannot be read costs only its own counters.

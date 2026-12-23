@@ -52,8 +52,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
 
 /// The corpus a campaign at `root` kept for a property, if it kept one.
 fn kept_corpus(root: &Path, binary: &str, test: &str) -> Option<PathBuf> {
-    let corpus = PropertyDir::new(root, binary, test).corpus();
-    corpus.is_dir().then_some(corpus)
+    PropertyDir::new(root, binary, test).kept_corpus()
 }
 
 fn wrapper(command: &[OsString]) -> Result<u8> {

@@ -130,10 +130,11 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         }
     })?;
 
-    campaign::start(&root)?;
+    let id = campaign::start(&root)?;
     let tests = list::binary_tests(&binaries)?;
     list::write(
         &root,
+        &id,
         &tests
             .iter()
             .map(|t| (t.binary.name.clone(), t.name.clone()))

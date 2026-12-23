@@ -8,7 +8,7 @@
 //! earlier campaigns, which [`Record::read`] still reads for a directory no
 //! run has written a record to since.
 
-use crate::layout::PropertyDir;
+use crate::layout::{failing_inputs, PropertyDir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -33,6 +33,11 @@ pub struct Record {
     /// so that a finding since fixed is not taken for this run's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts_before: Vec<String>,
+    /// The artifacts this run wrote, new or over an earlier run's, and those
+    /// of earlier attempts at it in the same campaign.  `None` until the run
+    /// is over; see [`Record::failing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Vec<String>>,
     /// How the property's process ended; `None` while it runs, or if the
     /// wrapper was killed with it.
     pub exit: Option<Exit>,
@@ -83,6 +88,18 @@ impl std::fmt::Display for Exit {
 }
 
 impl Record {
+    /// The inputs that failed in this run, of those still in `dir`.  A record
+    /// that does not say, its wrapper killed with the property, leaves the
+    /// ones that were not there before.
+    pub fn failing(&self, dir: &PropertyDir) -> Result<Vec<String>> {
+        let mut names = failing_inputs(&dir.artifacts())?;
+        names.retain(|name| match &self.findings {
+            Some(findings) => findings.contains(name),
+            None => !self.artifacts_before.contains(name),
+        });
+        Ok(names)
+    }
+
     /// Replaces `record.json` in `dir`.
     pub fn write(&self, dir: &PropertyDir) -> Result<()> {
         let (path, partial) = (dir.record(), dir.record_partial());
@@ -128,6 +145,7 @@ impl Record {
                 reason: field(&budget, 1).unwrap_or_default(),
             }),
             artifacts_before: Vec::new(),
+            findings: None,
             exit: None,
             merge: match (
                 number(&minimized, 0),
@@ -179,6 +197,7 @@ mod tests {
                 reason: "known".into(),
             }),
             artifacts_before: Vec::new(),
+            findings: Some(vec!["crash-2".into()]),
             exit: Some(Exit::Signal(9)),
             merge: Some(Merge::Kept {
                 reason: "the merge ran out of time".into(),
@@ -190,7 +209,8 @@ mod tests {
             text,
             "{\"schema\":1,\"campaign\":\"c1\",\"binary\":\"my-crate::fuzz\",\"test\":\"m::prop\",\
              \"runner\":\"nextest\",\"engine\":\"libfuzzer\",\
-             \"budget\":{\"seconds\":10,\"reason\":\"known\"},\"exit\":{\"signal\":9},\
+             \"budget\":{\"seconds\":10,\"reason\":\"known\"},\
+             \"findings\":[\"crash-2\"],\"exit\":{\"signal\":9},\
              \"merge\":{\"outcome\":\"kept\",\"reason\":\"the merge ran out of time\"}}\n"
         );
         assert_eq!(Record::read(&dir).unwrap(), Some(record));

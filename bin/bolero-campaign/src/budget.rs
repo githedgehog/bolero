@@ -82,6 +82,19 @@ impl Budget {
     }
 }
 
+/// The rows of a calibration, each with the directory of its property and
+/// its line.
+pub fn keyed(text: &str) -> Result<Vec<(String, &str)>> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, line)| {
+            let row: Row = serde_json::from_str(line).with_context(|| format!("line {}", i + 1))?;
+            Ok((PropertyDir::key(&row.binary, &row.test), line))
+        })
+        .collect()
+}
+
 /// The part of a `stats.jsonl` row calibration reads.
 #[derive(serde::Deserialize)]
 struct Row {

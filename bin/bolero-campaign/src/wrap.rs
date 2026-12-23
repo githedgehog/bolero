@@ -33,7 +33,13 @@ use crate::{
     runner,
 };
 use anyhow::{bail, Context, Result};
-use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    os::unix::process::ExitStatusExt,
+    time::{Duration, SystemTime},
+};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
     process::catch_stop_signals();
@@ -42,13 +48,13 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     let property = runner.property();
     let dir = PropertyDir::new(&config.root, &property.binary, &property.test);
     let campaign = campaign::current(&config.root)?;
+    let last = Record::read(&dir)?.filter(|r| campaign.is_some() && r.campaign == campaign);
     // `list` refuses names that share a directory, but not every campaign
     // has a list.  A record from an earlier campaign may be a renamed test's.
-    if let Some(other) = Record::read(&dir)?.filter(|r| {
-        campaign.is_some()
-            && r.campaign == campaign
-            && (&r.binary, &r.test) != (&property.binary, &property.test)
-    }) {
+    if let Some(other) = last
+        .as_ref()
+        .filter(|r| (&r.binary, &r.test) != (&property.binary, &property.test))
+    {
         bail!(
             "{} {} and {} {} would share the directory {}; rename one",
             other.binary,
@@ -58,6 +64,11 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             PropertyDir::key(&property.binary, &property.test)
         );
     }
+    // A retry that passes does not undo what the first attempt found.
+    let found = match &last {
+        Some(record) => record.failing(&dir)?,
+        None => Vec::new(),
+    };
     recover_corpus(&dir)?;
     for d in [dir.corpus(), dir.artifacts()] {
         fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
@@ -79,6 +90,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     };
     // Written now, so that a wrapper killed with its property still leaves
     // the names and the budget.
+    let before = artifact_times(&dir)?;
     let mut record = Record {
         schema: record::SCHEMA,
         campaign,
@@ -90,7 +102,12 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             seconds: budget.seconds,
             reason: budget.reason.as_str().into(),
         }),
-        artifacts_before: failing_inputs(&dir.artifacts())?,
+        artifacts_before: before
+            .keys()
+            .filter(|name| !found.contains(name))
+            .cloned()
+            .collect(),
+        findings: None,
         exit: None,
         merge: None,
     };
@@ -107,6 +124,15 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         (None, Some(signal)) => Exit::Signal(signal),
         (None, None) => Exit::Code(-1),
     });
+    // Artifacts are named by content, so failing again on an input that an
+    // earlier run kept adds no file, but writes the old one anew.
+    record.findings = Some(
+        artifact_times(&dir)?
+            .into_iter()
+            .filter(|(name, time)| found.contains(name) || before.get(name) != Some(time))
+            .map(|(name, _)| name)
+            .collect(),
+    );
     record.write(&dir)?;
 
     // Only a passing property that fuzzed has a corpus worth merging, and
@@ -136,6 +162,20 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(process::exit_code(status))
+}
+
+/// The inputs that failed, and when each was last written.
+fn artifact_times(dir: &PropertyDir) -> Result<BTreeMap<String, SystemTime>> {
+    failing_inputs(&dir.artifacts())?
+        .into_iter()
+        .map(|name| {
+            let path = dir.artifacts().join(&name);
+            let time = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .with_context(|| format!("reading {}", path.display()))?;
+            Ok((name, time))
+        })
+        .collect()
 }
 
 /// A warning on stderr; an annotation when GitHub Actions runs us.

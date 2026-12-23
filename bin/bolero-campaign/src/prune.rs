@@ -4,15 +4,21 @@
 //! It goes by the campaign's test list (see `list`) rather than by what ran,
 //! so an interrupted campaign keeps the corpora of the properties it never
 //! reached.  It refuses, deleting nothing, unless the list is the latest
-//! campaign's (see [`crate::campaign`]), some property ran in that campaign,
+//! campaign's (see [`crate::campaign`]), some test ran in that campaign (a
+//! wrapper that could not start its test does not count),
 //! and the list names every property that did: a list that misses one was made
 //! by another filter than the run, and would cost others their corpora too.
 //!
 //! Most of a campaign's tests are no properties, and leave only their logs and
 //! record.  `prune` drops those too, if the test passed in this campaign.
+//!
+//! It deletes only what is certain to be a property's directory (see
+//! [`PropertyDir::is_propertys`]), and first puts back a corpus that a merge
+//! cut short has left aside, since what is kept next may be only `corpus`.
 
 use crate::{
     campaign,
+    engine::recover_corpus,
     layout::{self, PropertyDir},
     list,
     record::{Exit, Record},
@@ -45,28 +51,25 @@ impl Pruned {
 
 pub fn prune(root: &Path) -> Result<Pruned> {
     let id = campaign::required(root)?;
-    let known = match list::read(root)? {
-        Some((Some(campaign), known)) if campaign == id && !known.is_empty() => known,
-        _ => bail!(
-            "no test list from this campaign ({}); not keeping its corpus",
-            list::tests_file(root).display()
-        ),
-    };
+    let known = list::required(root, &id).context("not keeping this campaign's corpus")?;
     let mut ran = 0;
     let mut gone = Vec::new();
     let mut unlisted = Vec::new();
     let mut idle = Vec::new();
     for (key, dir) in layout::property_dirs(root)? {
         let property = PropertyDir::at(dir.clone());
-        // Anything else is not a property's directory, whatever it is.
-        let ours = [property.record(), property.corpus(), property.artifacts()];
-        if !ours.iter().any(|p| p.exists()) {
+        if !known.contains(&key) && !property.is_propertys(&key)? {
             continue;
         }
+        recover_corpus(&property)?;
         let record =
             Record::read(&property)?.filter(|r| r.campaign.as_deref() == Some(id.as_str()));
         let now = record.is_some();
-        if now {
+        // The record alone is written before the test starts.
+        if record
+            .as_ref()
+            .is_some_and(|r| r.exit.is_some() || property.report().exists())
+        {
             ran += 1;
         }
         if !known.contains(&key) {
@@ -80,17 +83,21 @@ pub fn prune(root: &Path) -> Result<Pruned> {
         }
     }
     if ran == 0 {
-        bail!("no property ran this campaign; not keeping its corpus");
+        bail!("no test ran this campaign; not keeping its corpus");
     }
     if let Some(first) = unlisted.first() {
         bail!(
-            "{} of the {ran} tests that ran are not in this campaign's test list ({}), {first} first; not pruning by it",
+            "{} of the tests that ran are not in this campaign's test list ({}), {first} first; not pruning by it",
             unlisted.len(),
             list::tests_file(root).display()
         );
     }
     for dir in gone.iter().map(|(_, dir)| dir).chain(&idle) {
         fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
+        // The binary's directory, if that was its last test: fails otherwise.
+        if let Some(binary) = dir.parent() {
+            let _ = fs::remove_dir(binary);
+        }
     }
 
     let (mut corpora, mut inputs, mut bytes) = (0, 0, 0);
@@ -168,8 +175,12 @@ mod tests {
         let dir = PropertyDir::at(root.join(key));
         fs::create_dir_all(dir.corpus()).unwrap();
         fs::write(dir.corpus().join("input"), "12345").unwrap();
+        let (binary, test) = key.split_once('/').unwrap();
         Record {
             campaign: campaign.map(str::to_string),
+            binary: binary.into(),
+            test: test.into(),
+            exit: Some(Exit::Code(0)),
             ..Record::default()
         }
         .write(&dir)
@@ -194,7 +205,7 @@ mod tests {
     }
 
     fn refusal(root: &Path) -> String {
-        let error = prune(root).unwrap_err().to_string();
+        let error = format!("{:#}", prune(root).unwrap_err());
         assert!(root.join("b/old/corpus/input").exists());
         assert!(root.join("b/kept/corpus/input").exists());
         error
@@ -274,6 +285,56 @@ mod tests {
         assert!(other.exists());
     }
 
+    /// Somebody else's directory may well have an `artifacts`, or a record
+    /// that is not ours.
+    #[test]
+    fn a_directory_that_may_not_be_a_propertys_stays() {
+        let root = campaign(&["b/kept", "b/old"]);
+        let r = root.path();
+        fs::create_dir_all(r.join("mine/results/artifacts")).unwrap();
+        fs::write(r.join("mine/results/notes.txt"), "mine").unwrap();
+        ran(r, "b/copy", None);
+        fs::rename(r.join("b/copy"), r.join("b/elsewhere")).unwrap();
+        fs::write(r.join("b/elsewhere/notes.txt"), "mine").unwrap();
+        assert!(prune(r).unwrap().dropped.is_empty());
+        assert!(r.join("mine/results/notes.txt").exists());
+        assert!(r.join("b/elsewhere/notes.txt").exists());
+    }
+
+    /// Killed between a merge's two renames, with no `wrap` since: what is
+    /// cached next is only `corpus`.
+    #[test]
+    fn a_corpus_set_aside_comes_back_first() {
+        let root = campaign(&["b/kept", "b/old"]);
+        let r = root.path();
+        for key in ["b/kept", "b/old"] {
+            fs::rename(r.join(key).join("corpus"), r.join(key).join("corpus.old")).unwrap();
+        }
+        let pruned = prune(r).unwrap();
+        assert_eq!((pruned.corpora, pruned.inputs), (2, 2));
+        assert!(r.join("b/kept/corpus/input").exists());
+        assert!(r.join("b/old/corpus/input").exists());
+    }
+
+    /// Every wrapper failed to start its test, so nothing shows that the list
+    /// is of what runs.
+    #[test]
+    fn a_test_that_never_started_did_not_run() {
+        let root = campaign(&["b/kept"]);
+        let dir = PropertyDir::at(root.path().join("b/kept"));
+        let record = Record::read(&dir).unwrap().unwrap();
+        Record {
+            exit: None,
+            ..record
+        }
+        .write(&dir)
+        .unwrap();
+        assert!(refusal(root.path()).contains("no test ran"));
+        // Killed with its test, the wrapper leaves no exit, but a report.
+        fs::write(dir.report(), "{}").unwrap();
+        assert_eq!(prune(root.path()).unwrap().ran, 1);
+    }
+
     #[test]
     fn an_earlier_campaigns_list_deletes_nothing() {
         let root = campaign(&["b/kept"]);
@@ -291,7 +352,7 @@ mod tests {
         let root = campaign(&["b/kept"]);
         let id = campaign::start(root.path()).unwrap();
         list(root.path(), &id, &["b/kept"]);
-        assert!(refusal(root.path()).contains("no property ran"));
+        assert!(refusal(root.path()).contains("no test ran"));
     }
 
     /// The list and the run disagree about which tests there are.
@@ -299,7 +360,7 @@ mod tests {
     fn a_list_that_misses_what_ran_deletes_nothing() {
         let root = campaign(&["b/other"]);
         let error = refusal(root.path());
-        assert!(error.contains("1 of the 1 tests that ran"), "{error}");
+        assert!(error.contains("1 of the tests that ran"), "{error}");
         assert!(error.contains("b/kept"), "{error}");
     }
 

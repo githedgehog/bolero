@@ -35,6 +35,18 @@ pub fn tests_file(root: &std::path::Path) -> PathBuf {
 /// Heads the test list, before the campaign's ID.  No key holds a `#`.
 const CAMPAIGN: &str = "# campaign ";
 
+/// The directories the test list of the campaign `id` names; an error if the
+/// latest list is another campaign's, or there is none.
+pub fn required(root: &Path, id: &str) -> Result<HashSet<String>> {
+    match read(root)? {
+        Some((Some(campaign), known)) if campaign == id && !known.is_empty() => Ok(known),
+        _ => bail!(
+            "no test list from this campaign ({})",
+            tests_file(root).display()
+        ),
+    }
+}
+
 /// The latest test list under a campaign root: the campaign it was made for,
 /// if it says, and the property directories it names.  `None` without one.
 pub fn read(root: &Path) -> Result<Option<(Option<String>, HashSet<String>)>> {
@@ -208,12 +220,13 @@ fn list_output(mut cmd: Command, name: &OsStr) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Writes the campaign's test list.
-pub fn write(root: &Path, tests: &[(String, String)]) -> Result<()> {
+/// Writes the test list of the campaign `id`, unless another has started in
+/// `root` since: the list may not be of its tests.
+pub fn write(root: &Path, id: &str, tests: &[(String, String)]) -> Result<()> {
     if tests.is_empty() {
         bail!("no tests listed; no test list written");
     }
-    let mut text = format!("{CAMPAIGN}{}\n", campaign::required(root)?);
+    let mut text = format!("{CAMPAIGN}{id}\n");
     let mut named = HashMap::new();
     for (binary, test) in tests {
         let key = PropertyDir::key(binary, test);
@@ -225,6 +238,12 @@ pub fn write(root: &Path, tests: &[(String, String)]) -> Result<()> {
         }
         text += &key;
         text.push('\n');
+    }
+    if campaign::required(root)? != id {
+        bail!(
+            "another campaign started in {} meanwhile; no test list written",
+            root.display()
+        );
     }
     campaign::write_whole(&tests_file(root), &text)?;
     println!(
@@ -254,7 +273,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     }
     let root = root.context(USAGE)?;
     // Before a list that can take a while.
-    campaign::required(&root)?;
+    let id = campaign::required(&root)?;
     let tests = if libtest {
         let binaries = rest
             .iter()
@@ -268,7 +287,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         let name = rest.first().context(USAGE)?;
         nextest_oneline(&list_output(process::command(rest)?, name)?)
     };
-    write(&root, &tests)?;
+    write(&root, &id, &tests)?;
     Ok(0)
 }
 

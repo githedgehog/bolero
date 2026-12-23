@@ -20,7 +20,7 @@
 use crate::{
     campaign,
     engine::count_files,
-    layout::{failing_inputs, property_dirs, PropertyDir},
+    layout::{property_dirs, PropertyDir},
     record::{Exit, Merge, Record},
 };
 use anyhow::{bail, Context, Result};
@@ -145,15 +145,35 @@ struct Row {
     merge_kept: Option<String>,
     /// From an earlier campaign than the root's latest.
     earlier: bool,
+    /// Whether the record is from a wrapper that keeps the exit.
+    wrapped: bool,
     exit: Option<Exit>,
     /// The inputs that failed in this run.
     failing: Vec<PathBuf>,
-    /// Whether it left a report or inputs.  A test that failed without either
-    /// may be no property at all, but has a row, so that it is not missed.
+    /// Whether it left a report or inputs.  A test that failed, or never
+    /// ended, without either may be no property at all, but has a row, so that
+    /// it is not missed.
     fuzzed: bool,
     source: Source,
     counters: Counters,
     classes: Vec<&'static str>,
+}
+
+impl Row {
+    /// Whether the wrapper left neither the test's exit nor a report: it could
+    /// not start the test, was killed with it, or is still running it.  Inputs
+    /// in the corpus are then an earlier run's.
+    fn never_ended(&self) -> bool {
+        self.wrapped && self.exit.is_none() && self.source == Source::None
+    }
+
+    /// Whether this campaign learned something about the property.
+    fn has_news(&self) -> bool {
+        !self.earlier
+            && (self.source != Source::None
+                || !self.failing.is_empty()
+                || self.exit.is_some_and(Exit::passed))
+    }
 }
 
 /// Rounds as JavaScript's `Math.round(v * 10 ** places) / 10 ** places`.
@@ -253,7 +273,7 @@ fn classify(row: &Row, seed_corpus: Option<u64>) -> Vec<&'static str> {
     if row.source == Source::None && row.fuzzed {
         classes.push("no-report");
     }
-    if row.source == Source::Checkpoint {
+    if row.source == Source::Checkpoint || row.never_ended() {
         classes.push("unfinished");
     }
     // Its corpus stays as large as the run left it, and the next run replays
@@ -319,20 +339,16 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
             };
             let record = Record::read(&property)?.unwrap_or_default();
             let failed = record.exit.is_some_and(|e| !e.passed());
-            let kept = failing_inputs(&property.artifacts())?;
-            let new: Vec<_> = kept
-                .iter()
-                .filter(|name| !record.artifacts_before.contains(name))
-                .cloned()
-                .collect();
-            // Artifacts are named by content, so a run that fails on an input
-            // an earlier run already kept adds no file.
-            let failing = if new.is_empty() && failed { kept } else { new };
-            let fuzzed = report.is_some()
-                || !failing.is_empty()
-                || !record.artifacts_before.is_empty()
-                || count_files(&property.corpus())? > 0;
-            if !fuzzed && !failed {
+            let wrapped = record.schema > 0;
+            let failing = record.failing(&property)?;
+            let inputs = !record.artifacts_before.is_empty()
+                || match property.kept_corpus() {
+                    Some(corpus) => count_files(&corpus)? > 0,
+                    None => false,
+                };
+            let never_ended = wrapped && record.exit.is_none() && text.is_empty();
+            let fuzzed = report.is_some() || !failing.is_empty() || inputs && !never_ended;
+            if !fuzzed && !failed && !never_ended {
                 continue;
             }
             let (counters, source, seed_corpus) = match &report {
@@ -383,6 +399,7 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 merge_s,
                 merge_kept,
                 earlier: id.is_some() && record.campaign != id,
+                wrapped,
                 exit: record.exit,
                 failing: failing
                     .iter()
@@ -399,6 +416,31 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
     }
     rows.sort_by(|a, b| a.binary.cmp(&b.binary).then_with(|| a.test.cmp(&b.test)));
     Ok((rows, rule))
+}
+
+/// A row as calibration keeps it.
+pub struct Line {
+    /// The property's directory (see [`PropertyDir::key`]).
+    pub key: String,
+    /// The row in `stats.jsonl`.
+    pub json: String,
+    /// Whether it says something that this campaign learned.
+    pub news: bool,
+    pub earlier: bool,
+}
+
+/// What `stats.jsonl` holds, for calibration.
+pub fn lines(root: &Path) -> Result<Vec<Line>> {
+    let (rows, _) = collect(root)?;
+    Ok(rows
+        .iter()
+        .map(|row| Line {
+            key: PropertyDir::key(&row.binary, &row.test),
+            json: row.json(),
+            news: row.has_news(),
+            earlier: row.earlier,
+        })
+        .collect())
 }
 
 /// A value as a TSV cell or a JSON value.
@@ -684,7 +726,7 @@ fn summary(all: &[Row], top: usize, rule: Option<&str>) -> String {
         &|r| format!("{:>13}", r.exit.map_or(String::new(), |e| e.to_string())),
     );
     section(
-        "unfinished: the run did not end normally; counters from its last report",
+        "unfinished: the run did not end normally, or has yet to; counters from its last report",
         count("unfinished"),
         &|r| {
             format!(

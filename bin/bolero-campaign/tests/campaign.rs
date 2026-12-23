@@ -111,6 +111,20 @@ fn list_refuses_an_empty_or_failed_list() {
     assert!(!root.path().join(".tests").exists());
 }
 
+/// The list takes a while, and another campaign starts meanwhile.
+#[test]
+fn list_is_for_the_campaign_it_began_in() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root_str(root.path());
+    start(root.path());
+    let slow = "echo other > \"$1/.started\"; echo c a::b";
+    let out = tool(&["list", r, "--", "sh", "-c", slow, "sh", r], &[]);
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("another campaign started"), "{error}");
+    assert!(!root.path().join(".tests").exists());
+}
+
 /// `a::b` and `a__b` have one directory between them.
 #[test]
 fn list_refuses_tests_that_would_share_a_directory() {
@@ -134,6 +148,7 @@ fn prune_drops_what_the_list_no_longer_names() {
         fs::write(r.join(dir).join("corpus/input"), "xy").unwrap();
         let record = serde_json::json!({
             "schema": 1, "campaign": campaign, "binary": "b", "test": "t",
+            "exit": {"code": 0},
         });
         fs::write(r.join(dir).join("record.json"), record.to_string()).unwrap();
     }
@@ -170,6 +185,13 @@ fn replay_adds_the_kept_corpus() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         corpus.to_str().unwrap()
+    );
+    // A merge cut short has left it aside.
+    let old = corpus.with_extension("old");
+    fs::rename(&corpus, &old).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        old.to_str().unwrap()
     );
 
     // Without a corpus for the test, or without a root, it runs unchanged.

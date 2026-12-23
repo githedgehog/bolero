@@ -6,7 +6,7 @@ use std::{fs, path::Path, process::Command};
 /// Fuzzing adds three inputs to the corpus (the last argument) and writes a
 /// report; a merge (`-merge=1`) keeps one of them in the merged directory (the
 /// argument before the last).  `FAKE_EXIT` sets the fuzzing run's exit code,
-/// `FAKE_MERGE=fail` makes the merge fail.
+/// `FAKE_CRASH` names an artifact it writes, `FAKE_MERGE=fail` makes the merge fail.
 const PROPERTY: &str = r#"
 set -eu
 set -- $BOLERO_LIBFUZZER_ARGS
@@ -24,6 +24,7 @@ case " $BOLERO_LIBFUZZER_ARGS " in
     echo "threads: $RUST_TEST_THREADS"
     echo "fuzzing" >&2
     for f in a b c; do echo "$f" > "$last/$f"; done
+    if [ -n "${FAKE_CRASH:-}" ]; then echo x > "$last/../artifacts/$FAKE_CRASH"; fi
     echo '{"final":true}' > "$BOLERO_REPORT"
     exit "${FAKE_EXIT:-0}"
     ;;
@@ -203,16 +204,8 @@ fn without_a_runner_it_refuses() {
 #[test]
 fn a_directory_belongs_to_one_test_in_a_campaign() {
     let root = tempfile::tempdir().unwrap();
-    let start = || {
-        let status = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
-            .arg("start")
-            .arg(root.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
     let other = [("NEXTEST_TEST_NAME", "m__prop")];
-    start();
+    start(root.path());
     assert!(wrap(root.path(), &[]).status.success());
     let out = wrap(root.path(), &other);
     assert!(!out.status.success(), "{out:?}");
@@ -221,7 +214,7 @@ fn a_directory_belongs_to_one_test_in_a_campaign() {
     let dir = root.path().join("my-crate__fuzz/m__prop");
     assert_eq!(record(&dir)["test"], "m::prop");
     // In the next campaign it may be a renamed test, which keeps the corpus.
-    start();
+    start(root.path());
     assert!(wrap(root.path(), &other).status.success());
 }
 
@@ -236,4 +229,41 @@ fn a_corpus_set_aside_by_an_interrupted_merge_comes_back() {
     assert!(out.status.success(), "{out:?}");
     assert!(dir.join("corpus/kept").exists());
     assert!(!dir.join("corpus.old").exists());
+}
+
+fn start(root: &Path) {
+    let status = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .arg("start")
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Which of the artifacts in a property's directory its last run is to blame
+/// for.
+#[test]
+fn a_finding_is_an_artifact_that_the_campaign_wrote() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let dir = r.join("my-crate__fuzz/m__prop");
+    let findings = |env: &[(&str, &str)]| {
+        wrap(r, env);
+        record(&dir)["findings"].clone()
+    };
+    let crash = |name| [("FAKE_EXIT", "77"), ("FAKE_CRASH", name)];
+    start(r);
+    assert_eq!(findings(&crash("crash-1")), serde_json::json!(["crash-1"]));
+    // A retry that passes, or fails on something else, forgets nothing.
+    assert_eq!(findings(&[]), serde_json::json!(["crash-1"]));
+    assert_eq!(
+        findings(&crash("crash-2")),
+        serde_json::json!(["crash-1", "crash-2"])
+    );
+    // The next campaign only blames what it hits itself: nothing if the
+    // failure left no input, and one of two that were there.
+    start(r);
+    assert_eq!(findings(&[("FAKE_EXIT", "101")]), serde_json::json!([]));
+    start(r);
+    assert_eq!(findings(&crash("crash-2")), serde_json::json!(["crash-2"]));
 }

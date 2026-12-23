@@ -4,6 +4,7 @@
 //! Tools that read a campaign (calibration, pruning, a CI cache) depend on
 //! this shape.
 
+use crate::record::Record;
 use std::path::{Path, PathBuf};
 
 /// A binary or test name as one directory name: every byte outside
@@ -135,6 +136,52 @@ impl PropertyDir {
     /// Where the old corpus waits while the merged one takes its place.
     pub fn corpus_old(&self) -> PathBuf {
         self.0.join("corpus.old")
+    }
+
+    /// The corpus there is, if any: [`Self::corpus`], or the old one that a
+    /// merge cut short has left aside.
+    pub fn kept_corpus(&self) -> Option<PathBuf> {
+        [self.corpus(), self.corpus_old()]
+            .into_iter()
+            .find(|dir| dir.is_dir())
+    }
+
+    /// Whether the directory, found under `key`, is certain to be a
+    /// property's.  Its record says so, by the names that led to the key; or,
+    /// for a corpus restored without one, it holds inputs and nothing that
+    /// this tool did not name.
+    pub fn is_propertys(&self, key: &str) -> anyhow::Result<bool> {
+        if let Some(record) = Record::read(self)? {
+            if Self::key(&record.binary, &record.test) == key {
+                return Ok(true);
+            }
+        }
+        if self.kept_corpus().is_none() && !self.artifacts().is_dir() {
+            return Ok(false);
+        }
+        let known = self.names();
+        for entry in std::fs::read_dir(&self.0)? {
+            if !known.contains(&entry?.path()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Everything the wrapper puts in a property's directory.
+    fn names(&self) -> Vec<PathBuf> {
+        let mut names = vec![
+            self.corpus(),
+            self.corpus_old(),
+            self.merged(),
+            self.artifacts(),
+            self.merge_artifacts(),
+            self.record(),
+            self.stderr_log(),
+            self.stdout_log(),
+        ];
+        names.extend(self.last_run_records());
+        names
     }
 
     /// Where a merge that crashes writes its artifact: not among the
