@@ -29,7 +29,7 @@
 //!   directory.
 //! - `stats <root> [--top N]`: a row per property from bolero's reports, in
 //!   `stats.tsv` and `stats.jsonl`, a summary, and the inputs that failed.
-//!   Drops the records of properties that ran but kept nothing first.
+//!   Changes nothing in the properties' directories.
 //! - `run <root> [--jobs N] -- <test binary>...`: a whole campaign over test
 //!   binaries without nextest, `run` itself the runner (one test a process,
 //!   by libtest's harness or, with `harness = false`, by `main`), each test

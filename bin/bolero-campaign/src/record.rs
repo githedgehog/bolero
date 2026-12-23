@@ -29,6 +29,10 @@ pub struct Record {
     pub runner: Option<String>,
     pub engine: Option<String>,
     pub budget: Option<BudgetRecord>,
+    /// The artifacts earlier runs had left when this one started, by name,
+    /// so that a finding since fixed is not taken for this run's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts_before: Vec<String>,
     /// How the property's process ended; `None` while it runs, or if the
     /// wrapper was killed with it.
     pub exit: Option<Exit>,
@@ -60,6 +64,22 @@ pub enum Merge {
     },
     /// The old corpus stays; `reason` says why.
     Kept { reason: String },
+}
+
+impl Exit {
+    /// Whether the property's process ended as a passing test does.
+    pub fn passed(self) -> bool {
+        self == Self::Code(0)
+    }
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "exit code {code}"),
+            Self::Signal(signal) => write!(f, "signal {signal}"),
+        }
+    }
 }
 
 impl Record {
@@ -107,6 +127,7 @@ impl Record {
                 seconds,
                 reason: field(&budget, 1).unwrap_or_default(),
             }),
+            artifacts_before: Vec::new(),
             exit: None,
             merge: match (
                 number(&minimized, 0),
@@ -157,6 +178,7 @@ mod tests {
                 seconds: 10,
                 reason: "known".into(),
             }),
+            artifacts_before: Vec::new(),
             exit: Some(Exit::Signal(9)),
             merge: Some(Merge::Kept {
                 reason: "the merge ran out of time".into(),

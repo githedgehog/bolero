@@ -156,6 +156,27 @@ impl PropertyDir {
     }
 }
 
+/// The files in an artifact directory that failed, sorted by name: all but
+/// libFuzzer's `slow-unit-*`, inputs that only took long.  Empty without the
+/// directory.
+pub fn failing_inputs(artifacts: &Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let entries = match std::fs::read_dir(artifacts) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r.with_context(|| format!("reading {}", artifacts.display()))?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_file() && !name.starts_with("slow-unit-") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +202,18 @@ mod tests {
             PropertyDir::key("my-crate::bin/x", "m::t"),
             "my-crate__bin_x/m__t"
         );
+    }
+
+    #[test]
+    fn slow_inputs_did_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["leak-3", "crash-1", "slow-unit-2"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(failing_inputs(dir.path()).unwrap(), ["crash-1", "leak-3"]);
+        assert!(failing_inputs(&dir.path().join("missing"))
+            .unwrap()
+            .is_empty());
     }
 }

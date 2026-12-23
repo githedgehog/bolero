@@ -1,6 +1,6 @@
 //! `stats` end to end, on a campaign root with each kind of property
 //! directory: a final report, a run killed mid-way, a property with inputs but
-//! no report, and a test that never fuzzed (whose records it drops).
+//! no report, and a test that never fuzzed (which gets no row).
 
 use std::{fs, path::Path, process::Command};
 
@@ -117,7 +117,7 @@ fn a_row_per_fuzzed_property() {
     // Sorted by binary, then test; the keys in their fixed order.
     assert_eq!(
         rows[0],
-        r#"{"binary":"bin","test":"guest","budget_s":null,"budget_reason":null,"merged_from":null,"merged_to":null,"merge_s":null,"merge_kept":null,"artifacts":0,"source":"none","verdict":null,"quiet_doublings":null,"stopped_on_plateau":false,"execs":null,"fuzz_execs":null,"exec_per_sec":null,"seconds":null,"edges_start":null,"edges_end":null,"edge_gain":null,"last_edge_exec":null,"late_jump":0,"features_start":null,"features_end":null,"valid_pct":null,"corpus":null,"slowest_unit_s":null,"peak_rss_mb":null,"classes":["no-report"]}"#
+        r#"{"binary":"bin","test":"guest","budget_s":null,"budget_reason":null,"merged_from":null,"merged_to":null,"merge_s":null,"merge_kept":null,"artifacts":0,"source":"none","verdict":null,"quiet_doublings":null,"stopped_on_plateau":false,"execs":null,"fuzz_execs":null,"exec_per_sec":null,"seconds":null,"edges_start":null,"edges_end":null,"edge_gain":null,"last_edge_exec":null,"late_jump":0,"features_start":null,"features_end":null,"valid_pct":null,"corpus":null,"slowest_unit_s":null,"peak_rss_mb":null,"earlier":false,"classes":["no-report"]}"#
     );
     assert!(
         rows[1].starts_with(r#"{"binary":"bin","test":"killed","#),
@@ -136,7 +136,7 @@ fn a_row_per_fuzzed_property() {
     );
     assert_eq!(
         rows[2],
-        r#"{"binary":"my-bin","test":"m::done","budget_s":10,"budget_reason":"known","merged_from":9,"merged_to":3,"merge_s":1,"merge_kept":null,"artifacts":0,"source":"report","verdict":"plateaued","quiet_doublings":3.32,"stopped_on_plateau":true,"execs":20010,"fuzz_execs":20000,"exec_per_sec":5002.5,"seconds":4,"edges_start":50,"edges_end":55,"edge_gain":5,"last_edge_exec":100,"late_jump":0,"features_start":60,"features_end":70,"valid_pct":40,"corpus":5,"slowest_unit_s":0,"peak_rss_mb":40,"classes":["low-valid"]}"#
+        r#"{"binary":"my-bin","test":"m::done","budget_s":10,"budget_reason":"known","merged_from":9,"merged_to":3,"merge_s":1,"merge_kept":null,"artifacts":0,"source":"report","verdict":"plateaued","quiet_doublings":3.32,"stopped_on_plateau":true,"execs":20010,"fuzz_execs":20000,"exec_per_sec":5002.5,"seconds":4,"edges_start":50,"edges_end":55,"edge_gain":5,"last_edge_exec":100,"late_jump":0,"features_start":60,"features_end":70,"valid_pct":40,"corpus":5,"slowest_unit_s":0,"peak_rss_mb":40,"earlier":false,"classes":["low-valid"]}"#
     );
 
     let tsv = fs::read_to_string(r.join("stats.tsv")).unwrap();
@@ -159,8 +159,9 @@ fn a_row_per_fuzzed_property() {
         rows[4]
     );
 
-    // The idle property's records went, with its directory; the rest stay.
-    assert!(!r.join("bin/plain").exists());
+    // Nothing in the properties' directories changed.
+    assert!(r.join("bin/plain/id").exists());
+    assert!(r.join("bin/plain/corpus").exists());
     assert!(r.join("bin/guest/stderr.log").exists());
     assert!(r.join("bin/done/id").exists());
     // Its failure is listed; its slow input is not.
@@ -181,4 +182,122 @@ fn a_root_without_fuzzed_properties_is_an_error() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
+}
+
+fn stats(root: &Path) -> (String, Vec<serde_json::Value>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .args(["stats".as_ref(), root.as_os_str()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let rows = fs::read_to_string(root.join("stats.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (String::from_utf8(out.stdout).unwrap(), rows)
+}
+
+fn record(campaign: &str, test: &str, exit: i32, before: &[&str]) -> String {
+    serde_json::json!({
+        "schema": 1, "campaign": campaign, "binary": "b", "test": test,
+        "artifacts_before": before, "exit": {"code": exit},
+    })
+    .to_string()
+}
+
+/// Which campaign a row is from, and whose finding an artifact is.
+#[test]
+fn only_this_campaigns_results_count() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    fs::write(r.join(".started"), "now\n").unwrap();
+    let done = report(true, 20_010, 55);
+    let crash = ("artifacts/crash-1", "x");
+    let run = |dir: &str, record: &str, files: &[(&str, &str)]| {
+        let mut all = vec![("report.json", done.as_str()), ("record.json", record)];
+        all.extend(files);
+        property(r, dir, &all);
+    };
+    run(
+        "b/fixed",
+        &record("now", "fixed", 0, &["crash-1"]),
+        &[crash],
+    );
+    run("b/new", &record("now", "new", 77, &[]), &[crash]);
+    run(
+        "b/still",
+        &record("now", "still", 77, &["crash-1"]),
+        &[crash],
+    );
+    run(
+        "b/unreached",
+        &record("before", "unreached", 77, &[]),
+        &[crash],
+    );
+
+    let (summary, rows) = stats(r);
+    assert!(summary.starts_with("3 properties fuzzed\n"), "{summary}");
+    assert!(
+        summary.contains("not reached this campaign: 1,"),
+        "{summary}"
+    );
+    assert!(summary.contains("  finding     2\n"), "{summary}");
+    assert!(!summary.contains("b/fixed/artifacts"), "{summary}");
+    assert!(!summary.contains("b/unreached/artifacts"), "{summary}");
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["test"].as_str().unwrap(),
+                row["earlier"].as_bool().unwrap(),
+                row["classes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"finding".into()),
+            )
+        })
+        .collect();
+    // The unreached property keeps its row, for the next calibration.
+    assert_eq!(
+        found,
+        [
+            ("fixed", false, false),
+            ("new", false, true),
+            ("still", false, true),
+            ("unreached", true, true),
+        ]
+    );
+}
+
+/// A test that failed before it fuzzed is reported, and its log kept.
+#[test]
+fn a_test_that_failed_in_setup_is_not_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    property(
+        r,
+        "b/setup",
+        &[
+            ("record.json", &record("now", "setup", 101, &[])),
+            ("stderr.log", "panicked\n"),
+        ],
+    );
+    let (summary, rows) = stats(r);
+    assert!(summary.starts_with("0 properties fuzzed\n"), "{summary}");
+    assert!(summary.contains("exit code 101  b setup\n"), "{summary}");
+    assert_eq!(rows[0]["classes"], serde_json::json!(["failed"]));
+    assert!(r.join("b/setup/stderr.log").exists());
+}
+
+/// One report that cannot be read costs only its own counters.
+#[test]
+fn a_bad_report_does_not_stop_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    property(r, "b/bad", &[("report.json", "{"), ("corpus/input", "x")]);
+    property(r, "b/good", &[("report.json", &report(true, 20_010, 55))]);
+    let (_, rows) = stats(r);
+    assert_eq!(rows[0]["classes"], serde_json::json!(["no-report"]));
+    assert_eq!(rows[1]["verdict"], "plateaued");
 }

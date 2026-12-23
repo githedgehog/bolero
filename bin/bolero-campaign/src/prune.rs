@@ -7,12 +7,15 @@
 //! campaign's (see [`crate::campaign`]), some property ran in that campaign,
 //! and the list names every property that did: a list that misses one was made
 //! by another filter than the run, and would cost others their corpora too.
+//!
+//! Most of a campaign's tests are no properties, and leave only their logs and
+//! record.  `prune` drops those too, if the test passed in this campaign.
 
 use crate::{
     campaign,
     layout::{self, PropertyDir},
     list,
-    record::Record,
+    record::{Exit, Record},
 };
 use anyhow::{bail, Context, Result};
 use std::{fs, io::Write as _, path::Path};
@@ -52,6 +55,7 @@ pub fn prune(root: &Path) -> Result<Pruned> {
     let mut ran = 0;
     let mut gone = Vec::new();
     let mut unlisted = Vec::new();
+    let mut idle = Vec::new();
     for (key, dir) in layout::property_dirs(root)? {
         let property = PropertyDir::at(dir.clone());
         // Anything else is not a property's directory, whatever it is.
@@ -59,7 +63,9 @@ pub fn prune(root: &Path) -> Result<Pruned> {
         if !ours.iter().any(|p| p.exists()) {
             continue;
         }
-        let now = Record::read(&property)?.is_some_and(|r| r.campaign.as_ref() == Some(&id));
+        let record =
+            Record::read(&property)?.filter(|r| r.campaign.as_deref() == Some(id.as_str()));
+        let now = record.is_some();
         if now {
             ran += 1;
         }
@@ -68,6 +74,9 @@ pub fn prune(root: &Path) -> Result<Pruned> {
                 unlisted.push(key.clone());
             }
             gone.push((key, dir));
+        } else if record.and_then(|r| r.exit).is_some_and(Exit::passed) && kept_nothing(&property)?
+        {
+            idle.push(dir);
         }
     }
     if ran == 0 {
@@ -80,7 +89,7 @@ pub fn prune(root: &Path) -> Result<Pruned> {
             list::tests_file(root).display()
         );
     }
-    for (_, dir) in &gone {
+    for dir in gone.iter().map(|(_, dir)| dir).chain(&idle) {
         fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
     }
 
@@ -101,6 +110,13 @@ pub fn prune(root: &Path) -> Result<Pruned> {
         inputs,
         bytes,
     })
+}
+
+/// Whether a run left neither a report nor an input.
+fn kept_nothing(property: &PropertyDir) -> Result<bool> {
+    Ok(!property.report().exists()
+        && files_and_bytes(&property.corpus())?.0 == 0
+        && files_and_bytes(&property.artifacts())?.0 == 0)
 }
 
 /// Files under `dir` at any depth, and their bytes; nothing if it is missing.
@@ -203,6 +219,44 @@ mod tests {
         assert!(pruned
             .summary()
             .contains("1 corpora, 1 inputs, 0 MiB; 1 tests ran; dropped 1"));
+    }
+
+    /// Of the tests that kept nothing, only one that passed in this campaign
+    /// has nothing to say.
+    #[test]
+    fn only_a_passing_test_that_kept_nothing_is_tidied() {
+        let root = campaign(&[
+            "b/kept",
+            "b/old",
+            "b/idle",
+            "b/failed",
+            "b/running",
+            "b/before",
+        ]);
+        let r = root.path();
+        let id = campaign::current(r).unwrap();
+        for (key, campaign, exit) in [
+            ("b/idle", id.clone(), Some(Exit::Code(0))),
+            ("b/failed", id.clone(), Some(Exit::Code(101))),
+            ("b/running", id, None),
+            ("b/before", Some("earlier".into()), Some(Exit::Code(0))),
+        ] {
+            let dir = PropertyDir::at(r.join(key));
+            fs::create_dir_all(dir.corpus()).unwrap();
+            fs::write(dir.stderr_log(), "why\n").unwrap();
+            Record {
+                campaign,
+                exit,
+                ..Record::default()
+            }
+            .write(&dir)
+            .unwrap();
+        }
+        assert!(prune(r).unwrap().dropped.is_empty());
+        assert!(!r.join("b/idle").exists());
+        for key in ["b/failed", "b/running", "b/before"] {
+            assert!(r.join(key).join("stderr.log").exists(), "{key}");
+        }
     }
 
     /// A deleted property goes even if it kept no corpus, only a finding; a

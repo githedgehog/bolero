@@ -8,12 +8,20 @@
 //! report at all (an engine that writes none, or a VM guest that could not)
 //! gets a row with only the wrapper's records.
 //!
+//! A root keeps the rows of properties the latest campaign (see
+//! [`crate::campaign`]) did not reach, marked `earlier`: calibration still
+//! wants them, and the summary leaves them out.  Nothing in a property's
+//! directory is changed, so `stats` can run beside a campaign; `prune` is what
+//! tidies.
+//!
 //! `stats.jsonl` is read back by later campaigns as their calibration, so its
 //! keys and their order stay as they are.
 
 use crate::{
-    layout::{property_dirs, PropertyDir},
-    record::{Merge, Record},
+    campaign,
+    engine::count_files,
+    layout::{failing_inputs, property_dirs, PropertyDir},
+    record::{Exit, Merge, Record},
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -135,7 +143,14 @@ struct Row {
     merge_s: Option<f64>,
     /// Why the merge left the corpus as it was, when it did.
     merge_kept: Option<String>,
-    artifacts: u64,
+    /// From an earlier campaign than the root's latest.
+    earlier: bool,
+    exit: Option<Exit>,
+    /// The inputs that failed in this run.
+    failing: Vec<PathBuf>,
+    /// Whether it left a report or inputs.  A test that failed without either
+    /// may be no property at all, but has a row, so that it is not missed.
+    fuzzed: bool,
     source: Source,
     counters: Counters,
     classes: Vec<&'static str>,
@@ -229,10 +244,13 @@ fn from_report(r: &Report) -> (Counters, Source, Option<u64>) {
 fn classify(row: &Row, seed_corpus: Option<u64>) -> Vec<&'static str> {
     let c = &row.counters;
     let mut classes = Vec::new();
-    if row.artifacts > 0 {
+    if !row.failing.is_empty() {
         classes.push("finding");
     }
-    if row.source == Source::None {
+    if row.exit.is_some_and(|e| !e.passed()) {
+        classes.push("failed");
+    }
+    if row.source == Source::None && row.fuzzed {
         classes.push("no-report");
     }
     if row.source == Source::Checkpoint {
@@ -276,115 +294,9 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
-/// Files directly in `dir`, but for those whose names start with `skip`.
-fn count_files(dir: &Path, skip: Option<&str>) -> Result<u64> {
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        r => r.with_context(|| format!("reading {}", dir.display()))?,
-    };
-    let mut n = 0;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && !skip.is_some_and(|p| entry.file_name().to_string_lossy().starts_with(p))
-        {
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
-fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            dirs.push(entry.path());
-        }
-    }
-    Ok(dirs)
-}
-
-/// The files a run leaves even when the property kept nothing.
-const RUN_RECORDS: [&str; 6] = [
-    "stderr.log",
-    "stdout.log",
-    "record.json",
-    "id",
-    "budget",
-    "minimized",
-];
-
-/// Drops the records of properties that ran without a report and kept no
-/// inputs (most of a campaign's tests are not properties at all), then the
-/// directories left empty.
-fn tidy(root: &Path) -> Result<()> {
-    for (_, dir) in property_dirs(root)? {
-        let property = PropertyDir::at(dir.clone());
-        if property.report().exists() {
-            continue;
-        }
-        let mut kept = 0;
-        for sub in subdirs(&dir)? {
-            kept += count_files(&sub, None)?;
-        }
-        if kept == 0 {
-            for name in RUN_RECORDS {
-                match fs::remove_file(dir.join(name)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(e)
-                            .with_context(|| format!("removing {}", dir.join(name).display()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    remove_empty_dirs(root, false)
-}
-
-/// Removes the empty directories under `dir`, deepest first, and `dir`
-/// itself if `this` and it ends up empty.
-fn remove_empty_dirs(dir: &Path, this: bool) -> Result<()> {
-    for sub in subdirs(dir)? {
-        remove_empty_dirs(&sub, true)?;
-    }
-    if this && fs::read_dir(dir)?.next().is_none() {
-        fs::remove_dir(dir).with_context(|| format!("removing {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-/// The inputs that failed, by property: every artifact but the slow ones.
-fn failures(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for (_, dir) in property_dirs(root)? {
-        let artifacts = PropertyDir::at(dir).artifacts();
-        let entries = match fs::read_dir(&artifacts) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", artifacts.display())),
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file()
-                && !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("slow-unit-")
-            {
-                files.push(entry.path());
-            }
-        }
-        files.sort();
-        found.extend(files);
-    }
-    Ok(found)
-}
-
 /// The rows, and the plateau rule the reports were judged by.
 fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
+    let id = campaign::current(root)?;
     let mut rows = Vec::new();
     let mut rule = None;
     for (_, dir) in property_dirs(root)? {
@@ -392,25 +304,40 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
             let bin = dir.parent().map(Path::to_path_buf).unwrap_or_default();
             let property = PropertyDir::at(dir.clone());
             let text = read_or_empty(&property.report())?;
+            // One bad report costs its own row's counters, not the others'.
             let report: Option<Report> = if text.is_empty() {
                 None
             } else {
-                Some(
-                    serde_json::from_str(&text)
-                        .with_context(|| format!("reading {}", property.report().display()))?,
-                )
+                serde_json::from_str(&text)
+                    .map_err(|e| {
+                        eprintln!(
+                            "warning: bolero-campaign: skipping the report {}: {e}",
+                            property.report().display()
+                        )
+                    })
+                    .ok()
             };
-            // libFuzzer counts an input that took too long as an artifact;
-            // it is not a finding.
-            let artifacts = count_files(&property.artifacts(), Some("slow-unit-"))?;
+            let record = Record::read(&property)?.unwrap_or_default();
+            let failed = record.exit.is_some_and(|e| !e.passed());
+            let kept = failing_inputs(&property.artifacts())?;
+            let new: Vec<_> = kept
+                .iter()
+                .filter(|name| !record.artifacts_before.contains(name))
+                .cloned()
+                .collect();
+            // Artifacts are named by content, so a run that fails on an input
+            // an earlier run already kept adds no file.
+            let failing = if new.is_empty() && failed { kept } else { new };
+            let fuzzed = report.is_some()
+                || !failing.is_empty()
+                || !record.artifacts_before.is_empty()
+                || count_files(&property.corpus())? > 0;
+            if !fuzzed && !failed {
+                continue;
+            }
             let (counters, source, seed_corpus) = match &report {
                 Some(r) => from_report(r),
-                // Without a report, only a property that left inputs behind
-                // was fuzzed at all.
-                None if artifacts > 0 || count_files(&property.corpus(), None)? > 0 => {
-                    (Counters::default(), Source::None, None)
-                }
-                None => continue,
+                None => (Counters::default(), Source::None, None),
             };
             if rule.is_none() {
                 if let Some(r) = &report {
@@ -426,7 +353,6 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                     .to_string_lossy()
                     .into_owned()
             };
-            let record = Record::read(&property)?.unwrap_or_default();
             let (merged_from, merged_to, merge_s) = match record.merge {
                 Some(Merge::Merged {
                     before,
@@ -456,7 +382,13 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 merged_to,
                 merge_s,
                 merge_kept,
-                artifacts,
+                earlier: id.is_some() && record.campaign != id,
+                exit: record.exit,
+                failing: failing
+                    .iter()
+                    .map(|name| property.artifacts().join(name))
+                    .collect(),
+                fuzzed,
                 source,
                 counters,
                 classes: Vec::new(),
@@ -512,7 +444,7 @@ fn js_number(f: f64) -> String {
 
 impl Row {
     /// The keys of `stats.jsonl`, in its order.
-    const JSON_KEYS: [&'static str; 29] = [
+    const JSON_KEYS: [&'static str; 30] = [
         "binary",
         "test",
         "budget_s",
@@ -541,11 +473,12 @@ impl Row {
         "corpus",
         "slowest_unit_s",
         "peak_rss_mb",
+        "earlier",
         "classes",
     ];
 
     /// The columns of `stats.tsv`, in its order.
-    const COLUMNS: [&'static str; 29] = [
+    const COLUMNS: [&'static str; 30] = [
         "binary",
         "test",
         "source",
@@ -575,6 +508,7 @@ impl Row {
         "slowest_unit_s",
         "peak_rss_mb",
         "artifacts",
+        "earlier",
     ];
 
     fn get(&self, key: &str) -> Cell<'_> {
@@ -590,7 +524,7 @@ impl Row {
             "merged_to" => float(self.merged_to),
             "merge_s" => float(self.merge_s),
             "merge_kept" => self.merge_kept.as_deref().map_or(Cell::Null, Cell::Str),
-            "artifacts" => Cell::Int(self.artifacts as i64),
+            "artifacts" => Cell::Int(self.failing.len() as i64),
             "source" => Cell::Str(self.source.as_str()),
             "verdict" => c.verdict.as_deref().map_or(Cell::Null, Cell::Str),
             "quiet_doublings" => float(c.quiet_doublings),
@@ -610,6 +544,7 @@ impl Row {
             "corpus" => int(c.corpus),
             "slowest_unit_s" => int(c.slowest_unit_s),
             "peak_rss_mb" => int(c.peak_rss_mb),
+            "earlier" => Cell::Bool(self.earlier),
             "classes" => Cell::List(&self.classes),
             other => unreachable!("no column {other}"),
         }
@@ -645,19 +580,33 @@ fn by(mut list: Vec<&Row>, key: fn(&Row) -> f64, descending: bool) -> Vec<&Row> 
     list
 }
 
-fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
+fn summary(all: &[Row], top: usize, rule: Option<&str>) -> String {
     let mut out = String::new();
+    let rows: Vec<&Row> = all.iter().filter(|r| !r.earlier).collect();
     let count = |c: &str| {
         rows.iter()
+            .copied()
             .filter(|r| r.classes.contains(&c))
             .collect::<Vec<_>>()
     };
     let verdict = |v: &str| {
         rows.iter()
+            .copied()
             .filter(|r| r.counters.verdict.as_deref() == Some(v))
             .collect::<Vec<_>>()
     };
-    let _ = writeln!(out, "{} properties fuzzed", rows.len());
+    let _ = writeln!(
+        out,
+        "{} properties fuzzed",
+        rows.iter().filter(|r| r.fuzzed).count()
+    );
+    if all.len() > rows.len() {
+        let _ = writeln!(
+            out,
+            "  not reached this campaign: {}, whose earlier results are not counted here",
+            all.len() - rows.len()
+        );
+    }
     let _ = writeln!(out, "  edge coverage ({}):", rule.unwrap_or("no reports"));
     for v in ["plateaued", "inconclusive", "discovering"] {
         let _ = writeln!(out, "    {v:<13} {}", verdict(v).len());
@@ -669,6 +618,7 @@ fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
     let _ = writeln!(out, "    stopped early on a plateau: {stopped}");
     for c in [
         "finding",
+        "failed",
         "no-report",
         "unfinished",
         "merge-kept",
@@ -727,6 +677,11 @@ fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
                 n(r.get("edge_gain"))
             )
         },
+    );
+    section(
+        "failed: the test itself did not pass; see its stderr.log",
+        count("failed"),
+        &|r| format!("{:>13}", r.exit.map_or(String::new(), |e| e.to_string())),
     );
     section(
         "unfinished: the run did not end normally; counters from its last report",
@@ -792,7 +747,7 @@ fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
     section(
         "peak RSS",
         by(
-            rows.iter().collect(),
+            rows.clone(),
             |r| r.counters.peak_rss_mb.unwrap_or(0) as f64,
             true,
         ),
@@ -820,7 +775,6 @@ pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
         }
     }
     let root = root.context(USAGE)?;
-    tidy(&root)?;
     let (rows, rule) = collect(&root)?;
     if rows.is_empty() {
         eprintln!(
@@ -844,7 +798,11 @@ pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
         tsv_path.display(),
         jsonl_path.display()
     );
-    let failed = failures(&root)?;
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.earlier)
+        .flat_map(|r| &r.failing)
+        .collect();
     if !failed.is_empty() {
         println!(
             "\ninputs that failed (to replay one, run its test from an ordinary, \
@@ -869,18 +827,6 @@ mod tests {
         assert_eq!(js_number(12.0), "12");
         assert_eq!(js_number(12.5), "12.5");
         assert_eq!(js_number(0.1 + 0.2), "0.30000000000000004");
-    }
-
-    #[test]
-    fn only_named_files_are_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        for f in ["crash-1", "slow-unit-2", "leak-3"] {
-            fs::write(dir.path().join(f), "").unwrap();
-        }
-        fs::create_dir(dir.path().join("sub")).unwrap();
-        assert_eq!(count_files(dir.path(), None).unwrap(), 3);
-        assert_eq!(count_files(dir.path(), Some("slow-unit-")).unwrap(), 2);
-        assert_eq!(count_files(&dir.path().join("missing"), None).unwrap(), 0);
     }
 
     #[test]

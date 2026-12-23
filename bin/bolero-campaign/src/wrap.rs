@@ -27,7 +27,7 @@ use crate::{
     campaign,
     config::{Config, EngineKind},
     engine::{count_files, Engine, LibFuzzer},
-    layout::PropertyDir,
+    layout::{failing_inputs, PropertyDir},
     process,
     record::{self, BudgetRecord, Exit, Merge, Record},
     runner,
@@ -72,6 +72,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             seconds: budget.seconds,
             reason: budget.reason.as_str().into(),
         }),
+        artifacts_before: failing_inputs(&dir.artifacts())?,
         exit: None,
         merge: None,
     };
