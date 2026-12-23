@@ -288,6 +288,28 @@ pub struct Report {
     pub seeding: bool,
 }
 
+/// The open file that `path` names by its descriptor, sharing its offset, if
+/// that is how it names one.  Opening `/dev/stdout` anew would start at the
+/// beginning of the file it is redirected to, and renaming over it would
+/// replace that file.
+#[cfg(all(unix, not(kani)))]
+fn open_stream(path: &std::path::Path) -> Option<std::io::Result<std::fs::File>> {
+    let path = path.to_str()?;
+    let fd: std::os::fd::RawFd = match path {
+        "/dev/stdout" => 1,
+        "/dev/stderr" => 2,
+        _ => ["/dev/fd/", "/proc/self/fd/"]
+            .iter()
+            .find_map(|dir| path.strip_prefix(dir))?
+            .parse()
+            .ok()
+            .filter(|fd| *fd >= 0)?,
+    };
+    // SAFETY: borrowed only to be duplicated, which fails if it is not open.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    Some(borrowed.try_clone_to_owned().map(std::fs::File::from))
+}
+
 impl Report {
     pub fn new(
         engine: &'static str,
@@ -422,22 +444,36 @@ impl Report {
 
     /// Writes the report to `path` through a sibling file renamed over it, so
     /// that a reader, or a run killed mid-write, never leaves half a report.
-    /// A symlink stays, and what it names is replaced; what is not a file, such
-    /// as `/dev/stdout`, is written to as it is.
+    /// A symlink stays, and what it names is replaced or created.  A stream the
+    /// process has open, such as `/dev/stdout`, is written to as the process
+    /// itself would, whatever it is redirected to; so is what is not a file.
     #[cfg(not(kani))]
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
         let text = self.to_json() + "\n";
-        let path = match std::fs::metadata(path) {
-            Ok(there) if !there.is_file() => {
-                use std::io::Write;
-                return std::fs::File::options()
-                    .write(true)
-                    .open(path)?
-                    .write_all(text.as_bytes());
+        let mut path = path.to_path_buf();
+        // As many links as Linux follows.
+        for _ in 0..40 {
+            #[cfg(unix)]
+            if let Some(stream) = open_stream(&path) {
+                // What the process has printed so far comes first.
+                let _ = std::io::stdout().flush();
+                return stream?.write_all(text.as_bytes());
             }
-            Ok(_) => path.canonicalize()?,
-            Err(_) => path.to_path_buf(),
-        };
+            let Ok(target) = std::fs::read_link(&path) else {
+                break;
+            };
+            path = match path.parent() {
+                Some(dir) => dir.join(target),
+                None => target,
+            };
+        }
+        if std::fs::metadata(&path).is_ok_and(|there| !there.is_file()) {
+            return std::fs::File::options()
+                .write(true)
+                .open(path)?
+                .write_all(text.as_bytes());
+        }
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
         let partial = std::path::PathBuf::from(partial);
@@ -879,6 +915,28 @@ mod tests {
             assert!(std::fs::read_to_string(&path)
                 .unwrap()
                 .contains(r#""final":false"#));
+            // What it names need not be there yet, nor be named in full.
+            let early = dir.join("early.json");
+            std::os::unix::fs::symlink("later.json", &early).unwrap();
+            report.write_to(&early).unwrap();
+            assert!(std::fs::symlink_metadata(&early).unwrap().is_symlink());
+            assert!(dir.join("later.json").is_file());
+            // A stream that is redirected to a file: what is in it stays, and
+            // each report and whatever else is printed follow one another.
+            use std::io::Write;
+            use std::os::fd::AsRawFd;
+            let log = dir.join("log");
+            let mut stream = std::fs::File::create(&log).unwrap();
+            let fd = format!("/dev/fd/{}", stream.as_raw_fd());
+            stream.write_all(b"before\n").unwrap();
+            report.write_to(std::path::Path::new(&fd)).unwrap();
+            stream.write_all(b"between\n").unwrap();
+            report.write_to(std::path::Path::new(&fd)).unwrap();
+            let json = report.to_json();
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!("before\n{json}\nbetween\n{json}\n")
+            );
             // Not a file, and in a directory that takes no `.partial`.
             report.write_to(std::path::Path::new("/dev/null")).unwrap();
         }
