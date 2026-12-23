@@ -24,6 +24,7 @@
 
 use crate::{
     budget::Budget,
+    campaign,
     config::{Config, EngineKind},
     engine::{count_files, Engine, LibFuzzer},
     layout::PropertyDir,
@@ -62,6 +63,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     // the names and the budget.
     let mut record = Record {
         schema: record::SCHEMA,
+        campaign: campaign::current(&config.root)?,
         binary: property.binary.clone(),
         test: property.test.clone(),
         runner: Some(runner.name().into()),

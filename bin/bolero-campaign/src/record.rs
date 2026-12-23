@@ -18,6 +18,10 @@ pub const SCHEMA: u32 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub schema: u32,
+    /// The campaign the run was part of (see [`crate::campaign`]); `None` if
+    /// none was started, or for a record from before campaigns had IDs.
+    #[serde(default)]
+    pub campaign: Option<String>,
     /// The names the property's directory slugs came from.
     pub binary: String,
     pub test: String,
@@ -94,6 +98,7 @@ impl Record {
         let number = |v: &Option<Vec<String>>, i: usize| field(v, i).and_then(|s| s.parse().ok());
         Ok(Some(Self {
             schema: 0,
+            campaign: None,
             binary: id.first().cloned().unwrap_or_default(),
             test: id.get(1).cloned().unwrap_or_default(),
             runner: None,
@@ -143,6 +148,7 @@ mod tests {
         let (_root, dir) = dir();
         let record = Record {
             schema: SCHEMA,
+            campaign: Some("c1".into()),
             binary: "my-crate::fuzz".into(),
             test: "m::prop".into(),
             runner: Some("nextest".into()),
@@ -160,7 +166,7 @@ mod tests {
         let text = fs::read_to_string(dir.record()).unwrap();
         assert_eq!(
             text,
-            "{\"schema\":1,\"binary\":\"my-crate::fuzz\",\"test\":\"m::prop\",\
+            "{\"schema\":1,\"campaign\":\"c1\",\"binary\":\"my-crate::fuzz\",\"test\":\"m::prop\",\
              \"runner\":\"nextest\",\"engine\":\"libfuzzer\",\
              \"budget\":{\"seconds\":10,\"reason\":\"known\"},\"exit\":{\"signal\":9},\
              \"merge\":{\"outcome\":\"kept\",\"reason\":\"the merge ran out of time\"}}\n"

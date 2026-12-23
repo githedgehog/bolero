@@ -21,6 +21,9 @@
 //!
 //! Subcommands:
 //!
+//! - `start <root>`: begin a campaign, giving it the ID that tells its records
+//!   from an earlier campaign's ([`campaign`]).  First of all, except before
+//!   `run`, which starts its own.
 //! - `wrap -- <command>...`: run one property's fuzzing command, as a test
 //!   runner's wrapper (nextest's `run-wrapper`), and leave its records in its
 //!   directory.
@@ -44,6 +47,7 @@
 //!   corpus kept for it under `<root>`.
 
 mod budget;
+mod campaign;
 mod config;
 mod engine;
 mod layout;
@@ -59,7 +63,8 @@ mod wrap;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: bolero-campaign wrap -- <command> [<arg>...]
+const USAGE: &str = "usage: bolero-campaign start <campaign root>
+       bolero-campaign wrap -- <command> [<arg>...]
        bolero-campaign stats <campaign root> [--top N]
        bolero-campaign run <campaign root> [--jobs N] -- [<name>=]<test binary>...
        bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
@@ -75,6 +80,7 @@ fn main() -> ExitCode {
             Some("--") if args.len() > 2 => wrap::main(&args[2..]),
             _ => Err(anyhow::anyhow!("{USAGE}")),
         },
+        Some("start") => campaign::main(&args[1..]),
         Some("stats") => stats::main(&args[1..]),
         Some("replay") => replay::main(&args[1..]),
         Some("list") => list::main(&args[1..]),

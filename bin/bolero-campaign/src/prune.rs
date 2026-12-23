@@ -3,28 +3,19 @@
 //!
 //! It goes by the campaign's test list (see `list`) rather than by what ran,
 //! so an interrupted campaign keeps the corpora of the properties it never
-//! reached.  It refuses, deleting nothing, without a list written since the
-//! campaign started (`<root>/.started`, which the caller touches), or if no
-//! property ran since.
+//! reached.  It refuses, deleting nothing, unless the list is the latest
+//! campaign's (see [`crate::campaign`]), some property ran in that campaign,
+//! and the list names every property that did: a list that misses one was made
+//! by another filter than the run, and would cost others their corpora too.
 
-use crate::{layout, list};
-use anyhow::{bail, Context, Result};
-use std::{
-    collections::HashSet,
-    fs,
-    io::Write as _,
-    path::{Path, PathBuf},
-    time::SystemTime,
+use crate::{
+    campaign,
+    layout::{self, PropertyDir},
+    list,
+    record::Record,
 };
-
-/// The marker the caller touches when a campaign starts.
-pub fn started_file(root: &Path) -> PathBuf {
-    root.join(".started")
-}
-
-fn mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()
-}
+use anyhow::{bail, Context, Result};
+use std::{fs, io::Write as _, path::Path};
 
 /// What `prune` did.
 #[derive(Debug, PartialEq, Eq)]
@@ -50,39 +41,44 @@ impl Pruned {
 }
 
 pub fn prune(root: &Path) -> Result<Pruned> {
-    let started = mtime(&started_file(root)).with_context(|| {
-        format!(
-            "{} is missing; no campaign started here",
-            started_file(root).display()
-        )
-    })?;
-    let tests_file = list::tests_file(root);
-    let tests = fs::read_to_string(&tests_file).unwrap_or_default();
-    if tests.is_empty() || mtime(&tests_file).is_none_or(|listed| listed <= started) {
-        bail!(
+    let id = campaign::required(root)?;
+    let known = match list::read(root)? {
+        Some((Some(campaign), known)) if campaign == id && !known.is_empty() => known,
+        _ => bail!(
             "no test list from this campaign ({}); not keeping its corpus",
-            tests_file.display()
-        );
-    }
-    let known: HashSet<&str> = tests.lines().filter(|l| !l.is_empty()).collect();
+            list::tests_file(root).display()
+        ),
+    };
     let mut ran = 0;
     let mut gone = Vec::new();
+    let mut unlisted = Vec::new();
     for (key, dir) in layout::property_dirs(root)? {
-        if !dir.join("corpus").exists() {
+        let property = PropertyDir::at(dir.clone());
+        // Anything else is not a property's directory, whatever it is.
+        let ours = [property.record(), property.corpus(), property.artifacts()];
+        if !ours.iter().any(|p| p.exists()) {
             continue;
         }
-        // Every run writes its record first; an earlier campaign's wrapper
-        // wrote its log.
-        let last_run = mtime(&dir.join("record.json")).or_else(|| mtime(&dir.join("stderr.log")));
-        if last_run.is_some_and(|t| t > started) {
+        let now = Record::read(&property)?.is_some_and(|r| r.campaign.as_ref() == Some(&id));
+        if now {
             ran += 1;
         }
-        if !known.contains(key.as_str()) {
+        if !known.contains(&key) {
+            if now {
+                unlisted.push(key.clone());
+            }
             gone.push((key, dir));
         }
     }
     if ran == 0 {
         bail!("no property ran this campaign; not keeping its corpus");
+    }
+    if let Some(first) = unlisted.first() {
+        bail!(
+            "{} of the {ran} tests that ran are not in this campaign's test list ({}), {first} first; not pruning by it",
+            unlisted.len(),
+            list::tests_file(root).display()
+        );
     }
     for (_, dir) in &gone {
         fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
@@ -150,42 +146,47 @@ pub fn main(args: &[std::ffi::OsString]) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    fn touch(path: &Path, at: SystemTime) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    /// A run of the property `key` in `campaign`, one input kept.
+    fn ran(root: &Path, key: &str, campaign: Option<&str>) {
+        let dir = PropertyDir::at(root.join(key));
+        fs::create_dir_all(dir.corpus()).unwrap();
+        fs::write(dir.corpus().join("input"), "12345").unwrap();
+        Record {
+            campaign: campaign.map(str::to_string),
+            ..Record::default()
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        file.set_modified(at).unwrap();
+        .write(&dir)
+        .unwrap();
     }
 
-    /// A campaign root that started at `t0`, with `kept` and `old` property
-    /// directories and a test list naming `listed`.
-    fn campaign(listed: &[&str]) -> (tempfile::TempDir, SystemTime) {
+    fn list(root: &Path, id: &str, keys: &[&str]) {
+        let text = format!("# campaign {id}\n{}\n", keys.join("\n"));
+        fs::write(list::tests_file(root), text).unwrap();
+    }
+
+    /// A campaign that ran `b/kept`, over a root where an earlier one ran
+    /// `b/old`, and whose test list names `listed`.
+    fn campaign(listed: &[&str]) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let r = root.path();
-        let t0 = SystemTime::now() - Duration::from_secs(1000);
-        let after = t0 + Duration::from_secs(10);
-        touch(&started_file(r), t0);
-        for dir in ["b/kept", "b/old"] {
-            touch(&r.join(dir).join("corpus/input"), t0);
-            fs::write(r.join(dir).join("corpus/input"), "12345").unwrap();
-        }
-        touch(&r.join("b/kept/record.json"), after);
-        let text: String = listed.iter().map(|l| format!("{l}\n")).collect();
-        fs::write(list::tests_file(r), text).unwrap();
-        touch(&list::tests_file(r), after);
-        (root, t0)
+        ran(r, "b/old", Some("earlier"));
+        let id = campaign::start(r).unwrap();
+        ran(r, "b/kept", Some(&id));
+        list(r, &id, listed);
+        root
+    }
+
+    fn refusal(root: &Path) -> String {
+        let error = prune(root).unwrap_err().to_string();
+        assert!(root.join("b/old/corpus/input").exists());
+        assert!(root.join("b/kept/corpus/input").exists());
+        error
     }
 
     #[test]
     fn unlisted_corpora_go_and_listed_ones_stay() {
-        let (root, _) = campaign(&["b/kept", "b/never-ran"]);
+        let root = campaign(&["b/kept", "b/never-ran"]);
         let pruned = prune(root.path()).unwrap();
         assert_eq!(
             pruned,
@@ -204,29 +205,48 @@ mod tests {
             .contains("1 corpora, 1 inputs, 0 MiB; 1 tests ran; dropped 1"));
     }
 
+    /// A deleted property goes even if it kept no corpus, only a finding; a
+    /// directory that is no property's stays.
     #[test]
-    fn a_stale_list_deletes_nothing() {
-        let (root, t0) = campaign(&["b/kept"]);
-        touch(&list::tests_file(root.path()), t0 - Duration::from_secs(5));
-        assert!(prune(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains("no test list"));
-        assert!(root.path().join("b/old").exists());
+    fn what_goes_is_a_property_corpus_or_not() {
+        let root = campaign(&["b/kept", "b/old"]);
+        let crash = root.path().join("b/crashed/artifacts/crash-1");
+        fs::create_dir_all(crash.parent().unwrap()).unwrap();
+        fs::write(&crash, "x").unwrap();
+        let other = root.path().join("not/ours/id");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "someone's").unwrap();
+        assert_eq!(prune(root.path()).unwrap().dropped, ["b/crashed"]);
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn an_earlier_campaigns_list_deletes_nothing() {
+        let root = campaign(&["b/kept"]);
+        list(root.path(), "earlier", &["b/kept"]);
+        assert!(refusal(root.path()).contains("no test list"));
+        // Nor does one that names no campaign, or no list at all.
+        fs::write(list::tests_file(root.path()), "b/kept\n").unwrap();
+        assert!(refusal(root.path()).contains("no test list"));
+        fs::remove_file(list::tests_file(root.path())).unwrap();
+        assert!(refusal(root.path()).contains("no test list"));
     }
 
     #[test]
     fn nothing_ran_deletes_nothing() {
-        let (root, t0) = campaign(&["b/kept"]);
-        touch(
-            &root.path().join("b/kept/record.json"),
-            t0 - Duration::from_secs(5),
-        );
-        assert!(prune(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains("no property ran"));
-        assert!(root.path().join("b/old").exists());
+        let root = campaign(&["b/kept"]);
+        let id = campaign::start(root.path()).unwrap();
+        list(root.path(), &id, &["b/kept"]);
+        assert!(refusal(root.path()).contains("no property ran"));
+    }
+
+    /// The list and the run disagree about which tests there are.
+    #[test]
+    fn a_list_that_misses_what_ran_deletes_nothing() {
+        let root = campaign(&["b/other"]);
+        let error = refusal(root.path());
+        assert!(error.contains("1 of the 1 tests that ran"), "{error}");
+        assert!(error.contains("b/kept"), "{error}");
     }
 
     #[test]

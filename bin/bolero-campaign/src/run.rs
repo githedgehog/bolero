@@ -18,15 +18,15 @@
 //! [`process::GRACE`] later.
 
 use crate::{
+    campaign,
     config::{self, Config},
     layout::PropertyDir,
     list::{self, Binary, Harness, Test},
-    process, prune, runner,
+    process, runner,
 };
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsString,
-    fs,
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
@@ -130,8 +130,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         }
     })?;
 
-    fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-    fs::write(prune::started_file(&root), "")?;
+    campaign::start(&root)?;
     let tests = list::binary_tests(&binaries)?;
     list::write(
         &root,

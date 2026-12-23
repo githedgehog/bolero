@@ -64,11 +64,16 @@ fn run_fuzzes_each_test_through_wrap() {
     // The tests' own output stays in their logs.
     assert!(!stdout.contains("fuzzing"), "{stdout}");
 
+    let id = fs::read_to_string(r.join(".started")).unwrap();
     assert_eq!(
         fs::read_to_string(r.join(".tests")).unwrap(),
-        "props/m__pass\nprops/m__fail\n"
+        format!("# campaign {id}props/m__pass\nprops/m__fail\n")
     );
-    assert!(r.join(".started").exists());
+    // Each run's record names the campaign, for `prune` and `stats`.
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(r.join("props/m__pass/record.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["campaign"], id.trim());
     let pass = r.join("props/m__pass");
     assert_eq!(
         fs::read_to_string(pass.join("stderr.log")).unwrap(),
@@ -154,9 +159,10 @@ fn run_fuzzes_a_binary_without_a_harness_as_one_property() {
         stdout.contains("3 of 3 tests ran: 2 passed, 1 failed, 0 timed out"),
         "{stdout}\n{out:?}"
     );
+    let id = fs::read_to_string(r.join(".started")).unwrap();
     assert_eq!(
         fs::read_to_string(r.join(".tests")).unwrap(),
-        "fuzz_bytes/fuzz_bytes\nprops/m__pass\nprops/m__fail\n"
+        format!("# campaign {id}fuzz_bytes/fuzz_bytes\nprops/m__pass\nprops/m__fail\n")
     );
     let dir = r.join("fuzz_bytes/fuzz_bytes");
     assert_eq!(

@@ -5,17 +5,19 @@
 //! from which build, is the caller's business); with libtest, asks each test
 //! binary for its tests (see [`binary_tests`]), a binary without libtest's
 //! harness included.  Writes the directory of every test listed to
-//! `<root>/.tests`, one `<slug(binary)>/<slug(test)>` a line.  `prune` keeps
-//! the directories listed there, so list before the campaign runs: an
-//! interrupted campaign then still keeps the corpora of the properties it
-//! never reached.
+//! `<root>/.tests`, one `<slug(binary)>/<slug(test)>` a line, under a line
+//! naming the campaign (see [`crate::campaign`]).  `prune` keeps the
+//! directories listed there, so list after `start` and before the campaign
+//! runs: an interrupted campaign then still keeps the corpora of the
+//! properties it never reached.
 //!
 //! A runner lists every test, not only the properties: nothing outside a test
 //! says whether it calls bolero.
 
-use crate::{layout::PropertyDir, process};
+use crate::{campaign, layout::PropertyDir, process};
 use anyhow::{bail, Context, Result};
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -28,6 +30,31 @@ const USAGE: &str = "usage: bolero-campaign list <campaign root> [--runner nexte
 /// The test list's file under a campaign root.
 pub fn tests_file(root: &std::path::Path) -> PathBuf {
     root.join(".tests")
+}
+
+/// Heads the test list, before the campaign's ID.  No key holds a `#`.
+const CAMPAIGN: &str = "# campaign ";
+
+/// The latest test list under a campaign root: the campaign it was made for,
+/// if it says, and the property directories it names.  `None` without one.
+pub fn read(root: &Path) -> Result<Option<(Option<String>, HashSet<String>)>> {
+    let path = tests_file(root);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let campaign = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix(CAMPAIGN))
+        .map(str::to_string);
+    let keys = text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    Ok(Some((campaign, keys)))
 }
 
 /// The tests `cargo nextest list --message-format oneline` printed, as
@@ -186,12 +213,12 @@ pub fn write(root: &Path, tests: &[(String, String)]) -> Result<()> {
     if tests.is_empty() {
         bail!("no tests listed; no test list written");
     }
-    fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
-    let text: String = tests
-        .iter()
-        .map(|(binary, test)| PropertyDir::key(binary, test) + "\n")
-        .collect();
-    fs::write(tests_file(root), text)?;
+    let mut text = format!("{CAMPAIGN}{}\n", campaign::required(root)?);
+    for (binary, test) in tests {
+        text += &PropertyDir::key(binary, test);
+        text.push('\n');
+    }
+    campaign::write_whole(&tests_file(root), &text)?;
     println!(
         "listed {} tests in {}",
         tests.len(),
@@ -218,6 +245,8 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         }
     }
     let root = root.context(USAGE)?;
+    // Before a list that can take a while.
+    campaign::required(&root)?;
     let tests = if libtest {
         let binaries = rest
             .iter()

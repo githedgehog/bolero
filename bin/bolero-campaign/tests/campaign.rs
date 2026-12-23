@@ -4,7 +4,6 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output},
-    time::{Duration, SystemTime},
 };
 
 fn tool(args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -20,10 +19,22 @@ fn root_str(root: &Path) -> &str {
     root.to_str().unwrap()
 }
 
+/// Starts a campaign in `root`, for its ID.
+fn start(root: &Path) -> String {
+    let out = tool(&["start", root_str(root)], &[]);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
 #[test]
 fn list_keeps_the_runners_list() {
     let root = tempfile::tempdir().unwrap();
     let r = root_str(root.path());
+    // Nothing to list for, yet.
+    let out = tool(&["list", r, "--", "echo", "b t"], &[]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("bolero-campaign start"));
+    let id = start(root.path());
     // nextest's `--message-format oneline`: binary id, then test name.
     let out = tool(
         &[
@@ -38,7 +49,7 @@ fn list_keeps_the_runners_list() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(root.path().join(".tests")).unwrap(),
-        "my-crate__fuzz/m__a\nmy-crate__fuzz/m__b\n"
+        format!("# campaign {id}\nmy-crate__fuzz/m__a\nmy-crate__fuzz/m__b\n")
     );
 }
 
@@ -52,6 +63,7 @@ fn list_asks_libtest_binaries() {
     fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let r = root_str(root.path());
     let named = format!("other={}", script.display());
+    let id = start(root.path());
     let out = tool(
         &[
             "list",
@@ -67,7 +79,7 @@ fn list_asks_libtest_binaries() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         fs::read_to_string(root.path().join(".tests")).unwrap(),
-        "t/a__b\nother/a__b\n"
+        format!("# campaign {id}\nt/a__b\nother/a__b\n")
     );
     // Two binaries one name would mix their corpora.
     let out = tool(
@@ -89,6 +101,7 @@ fn list_asks_libtest_binaries() {
 fn list_refuses_an_empty_or_failed_list() {
     let root = tempfile::tempdir().unwrap();
     let r = root_str(root.path());
+    start(root.path());
     assert!(!tool(&["list", r, "--", "true"], &[]).status.success());
     assert!(
         !tool(&["list", r, "--", "sh", "-c", "echo b t; exit 3"], &[])
@@ -102,20 +115,16 @@ fn list_refuses_an_empty_or_failed_list() {
 fn prune_drops_what_the_list_no_longer_names() {
     let root = tempfile::tempdir().unwrap();
     let r = root.path();
-    let past = SystemTime::now() - Duration::from_secs(60);
-    fs::write(r.join(".started"), "").unwrap();
-    fs::File::options()
-        .write(true)
-        .open(r.join(".started"))
-        .unwrap()
-        .set_modified(past)
-        .unwrap();
-    for dir in ["b/kept", "b/gone"] {
+    let id = start(r);
+    for (dir, campaign) in [("b/kept", id.as_str()), ("b/gone", "earlier")] {
         fs::create_dir_all(r.join(dir).join("corpus")).unwrap();
         fs::write(r.join(dir).join("corpus/input"), "xy").unwrap();
-        fs::write(r.join(dir).join("record.json"), "{}").unwrap();
+        let record = serde_json::json!({
+            "schema": 1, "campaign": campaign, "binary": "b", "test": "t",
+        });
+        fs::write(r.join(dir).join("record.json"), record.to_string()).unwrap();
     }
-    fs::write(r.join(".tests"), "b/kept\n").unwrap();
+    fs::write(r.join(".tests"), format!("# campaign {id}\nb/kept\n")).unwrap();
     let out = tool(&["prune", root_str(r)], &[]);
     assert!(out.status.success(), "{out:?}");
     assert!(r.join("b/kept/corpus/input").exists());
