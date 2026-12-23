@@ -117,6 +117,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         jobs,
         binaries,
     } = Args::parse(args, USAGE)?;
+    let root = std::path::absolute(&root).context("finding the campaign root")?;
     let root_text = root
         .to_str()
         .context("the campaign root is not UTF-8")?
@@ -141,6 +142,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
             .collect::<Vec<_>>(),
     )?;
 
+    let tests = list::without_ignored(tests);
     let limit = Duration::from_secs(config.longest() + config.merge_seconds + SLACK);
     let exe = std::env::current_exe().context("finding this tool's own path")?;
     process::catch_stop_signals();

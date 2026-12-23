@@ -137,6 +137,9 @@ pub struct Test {
     pub binary: Binary,
     pub name: String,
     pub harness: Harness,
+    /// `#[ignore]`d: libtest, asked to run it, says it passed without running
+    /// it.  Listed all the same, so that `prune` keeps its corpus.
+    pub ignored: bool,
 }
 
 /// What [`binary_tests`]' listing printed, as `(test, harness)`.
@@ -145,12 +148,15 @@ pub struct Test {
 /// tests).  A binary without libtest's harness ignores the arguments and runs
 /// its `main`, where bolero, asked by `CARGO_BOLERO_SELECT=all` as
 /// cargo-bolero asks it, prints its target as a line of JSON and returns
-/// without fuzzing.  That line names the binary's only property: bolero's
-/// `check!()` returns from `main` once it has printed.
+/// without fuzzing.  The first such line names the binary's property, the only
+/// one that a run without arguments fuzzes: the engine never returns from it.
+///
+/// The target says whether it is harnessed too, but goes by the function it is
+/// in, and takes a helper of `main` for a test.  That a line was printed at all
+/// tells: a harness runs no test, and so no target, when it lists.
 pub fn listing(stdout: &str) -> Result<Vec<(String, Harness)>> {
     #[derive(serde::Deserialize)]
     struct Target {
-        is_harnessed: bool,
         test_name: String,
     }
     let mut tests = Vec::new();
@@ -160,9 +166,7 @@ pub fn listing(stdout: &str) -> Result<Vec<(String, Harness)>> {
         } else if line.starts_with(r#"{"__bolero_target""#) {
             let target: Target = serde_json::from_str(line)
                 .with_context(|| format!("reading bolero's target from {line}"))?;
-            // A harnessed target prints only when its test runs, which
-            // listing does not do.
-            if !target.is_harnessed {
+            if !tests.iter().any(|(_, harness)| *harness == Harness::None) {
                 tests.push((target.test_name, Harness::None));
             }
         }
@@ -188,20 +192,40 @@ pub fn binary_tests(binaries: &[Binary]) -> Result<Vec<Test>> {
                 binary.name
             );
         }
-        let mut cmd = Command::new(&binary.path);
-        cmd.args(["--list", "--format", "terse"])
-            .env("CARGO_BOLERO_SELECT", "all");
-        let listed = list_output(cmd, binary.path.as_os_str())
-            .with_context(|| format!("listing the tests of {}", binary.path.display()))?;
-        for (name, harness) in listing(&listed)? {
+        let list = |ignored: &[&str]| {
+            let mut cmd = Command::new(&binary.path);
+            cmd.args(["--list", "--format", "terse"])
+                .args(ignored)
+                .env("CARGO_BOLERO_SELECT", "all");
+            let listed = list_output(cmd, binary.path.as_os_str())
+                .with_context(|| format!("listing the tests of {}", binary.path.display()))?;
+            listing(&listed)
+        };
+        let listed = list(&[])?;
+        let ignored = if listed.iter().any(|(_, h)| *h == Harness::Libtest) {
+            list(&["--ignored"])?
+        } else {
+            Vec::new()
+        };
+        for (name, harness) in listed {
             tests.push(Test {
                 binary: binary.clone(),
+                ignored: ignored.iter().any(|(ignored, _)| *ignored == name),
                 name,
                 harness,
             });
         }
     }
     Ok(tests)
+}
+
+/// The tests to run: all but the ignored ones, which it counts on stdout.
+pub fn without_ignored(tests: Vec<Test>) -> Vec<Test> {
+    let (ignored, run): (Vec<_>, Vec<_>) = tests.into_iter().partition(|t| t.ignored);
+    if !ignored.is_empty() {
+        println!("not running {} ignored tests", ignored.len());
+    }
+    run
 }
 
 /// A list command's stdout; its stderr passes through.

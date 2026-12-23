@@ -100,9 +100,10 @@ impl Runner for Libtest {
             name_to_relaunch(command, &self.property);
         } else {
             // A relaunch told of a libtest test would pass libtest's
-            // arguments to a `main` that has none.
+            // arguments to a `main` that has none.  Said outright, since
+            // bolero takes a target in a helper of `main` for a libtest one.
             command
-                .env_remove("BOLERO_LIBTEST_HARNESS")
+                .env("BOLERO_LIBTEST_HARNESS", "0")
                 .env_remove("BOLERO_TEST_NAME");
         }
     }
@@ -205,7 +206,7 @@ mod tests {
         assert_eq!(
             envs,
             [
-                ("BOLERO_LIBTEST_HARNESS".as_ref(), None),
+                ("BOLERO_LIBTEST_HARNESS".as_ref(), Some("0".as_ref())),
                 ("BOLERO_TEST_NAME".as_ref(), None),
             ]
         );

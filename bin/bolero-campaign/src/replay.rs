@@ -58,10 +58,21 @@ fn kept_corpus(root: &Path, binary: &str, test: &str) -> Option<PathBuf> {
 fn wrapper(command: &[OsString]) -> Result<u8> {
     let mut cmd = process::command(command)?;
     let root = std::env::var_os(REPLAY_ROOT).filter(|r| !r.is_empty());
-    if let Some(root) = root {
+    if let Some(root) = root.map(PathBuf::from) {
+        // nextest runs each test in its package's directory: a relative root
+        // would name none, and every test would pass without its corpus.
+        if root.is_relative() {
+            anyhow::bail!("{REPLAY_ROOT}={} is not an absolute path", root.display());
+        }
+        if !root.is_dir() {
+            eprintln!(
+                "warning: bolero-campaign: no campaign to replay at {}",
+                root.display()
+            );
+        }
         let runner = runner::detect(|name| std::env::var(name).ok())?;
         let property = runner.property();
-        if let Some(corpus) = kept_corpus(root.as_ref(), &property.binary, &property.test) {
+        if let Some(corpus) = kept_corpus(&root, &property.binary, &property.test) {
             cmd.env("BOLERO_CORPUS_DIRS", corpus);
         }
     }
@@ -78,7 +89,8 @@ fn runner(args: &[OsString]) -> Result<u8> {
     if !root.is_dir() {
         anyhow::bail!("{} is not a campaign root", root.display());
     }
-    let tests = list::binary_tests(&binaries)?;
+    let root = std::path::absolute(&root).context("finding the campaign root")?;
+    let tests = list::without_ignored(list::binary_tests(&binaries)?);
     process::catch_stop_signals();
     let total = tests.len();
     let results = run::each_test(tests, jobs, |test| {

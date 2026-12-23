@@ -66,13 +66,23 @@ impl Config {
                 .parse::<u64>()
                 .with_context(|| format!("{name}={value:?} is not a whole number"))
         };
+        // Zero is no limit to the engine, not no time.
+        let positive = |name: &str, value: String| match number(name, value)? {
+            0 => bail!("{name} is 0; it must be at least 1"),
+            n => Ok(n),
+        };
         let root = PathBuf::from(required(ROOT)?);
-        let seconds = number(SECONDS, required(SECONDS)?)?;
+        // nextest runs each test in its package's directory, and each would
+        // have a root of its own.
+        if root.is_relative() {
+            bail!("{ROOT}={} is not an absolute path", root.display());
+        }
+        let seconds = positive(SECONDS, required(SECONDS)?)?;
         let calibrated = match get(CALIBRATED) {
             None => None,
             Some(index) => Some((
                 PathBuf::from(index),
-                number(NEW_FACTOR, required(NEW_FACTOR)?)?,
+                positive(NEW_FACTOR, required(NEW_FACTOR)?)?,
             )),
         };
         let merge_seconds = match get(MERGE_SECONDS) {
@@ -153,5 +163,14 @@ mod tests {
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20s")]).contains("whole number"));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (CALIBRATED, "/i")]).contains(NEW_FACTOR));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (ENGINE, "afl")]).contains("afl"));
+        assert!(error(&[(ROOT, "c"), (SECONDS, "20")]).contains("not an absolute path"));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "0")]).contains("at least 1"));
+        let factor = [
+            (ROOT, "/c"),
+            (SECONDS, "20"),
+            (CALIBRATED, "/i"),
+            (NEW_FACTOR, "0"),
+        ];
+        assert!(error(&factor).contains("at least 1"));
     }
 }

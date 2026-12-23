@@ -198,6 +198,23 @@ fn replay_adds_the_kept_corpus() {
     env[1] = ("NEXTEST_TEST_NAME", "m::b");
     assert_eq!(tool(&show, &env).stdout, b"");
     assert_eq!(tool(&show, &nextest).stdout, b"");
+    // A root that every test would look for in a directory of its own.
+    let out = tool(
+        &show,
+        &[nextest[0], nextest[1], ("BOLERO_CAMPAIGN_REPLAY_ROOT", "c")],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    // One that is not there is no reason not to test.
+    let out = tool(
+        &show,
+        &[
+            nextest[0],
+            nextest[1],
+            ("BOLERO_CAMPAIGN_REPLAY_ROOT", "/none/c"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no campaign to replay"));
     // The command's status is the wrapper's.
     assert_eq!(
         tool(&["replay", "--", "sh", "-c", "exit 7"], &nextest)
@@ -211,7 +228,8 @@ fn replay_adds_the_kept_corpus() {
 /// corpus they replay, and `m::fail` fails.
 const HARNESSED: &str = r#"#!/bin/sh
 case "$*" in
-"--list --format terse") printf 'm::kept: test\nm::fresh: test\nm::fail: test\n' ;;
+"--list --format terse") printf 'm::kept: test\nm::fresh: test\nm::fail: test\nm::skip: test\n' ;;
+"--list --format terse --ignored") printf 'm::skip: test\n' ;;
 "--exact m::kept" | "--exact m::fresh") echo "replaying [${BOLERO_CORPUS_DIRS:-}]" ;;
 "--exact m::fail") echo "it broke" >&2; exit 101 ;;
 *) echo "unexpected arguments: $*" >&2; exit 2 ;;

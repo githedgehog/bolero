@@ -140,7 +140,7 @@ impl Engine for LibFuzzer {
                 }
                 Some(_) => {}
             }
-            if !merge_succeeded(&std::fs::read_to_string(dir.merge_log())?) {
+            if !merge_succeeded(&String::from_utf8_lossy(&std::fs::read(dir.merge_log())?)) {
                 return kept("libFuzzer did not report a successful merge".into());
             }
             let after = count_files(&merged)?;

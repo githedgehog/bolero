@@ -3,13 +3,16 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-/// Lists two tests and a benchmark.  `m::pass` fuzzes as the `wrap` tests'
+/// Lists three tests, `m::skip` ignored, and a benchmark.  `m::pass` fuzzes as the `wrap` tests'
 /// property does; `m::fail` fails.
 const BINARY: &str = r#"#!/bin/sh
 set -eu
 case "$*" in
 "--list --format terse")
-    printf 'm::pass: test\nm::fail: test\nm::bench: bench\n'
+    printf 'm::pass: test\nm::fail: test\nm::skip: test\nm::bench: bench\n'
+    ;;
+"--list --format terse --ignored")
+    printf 'm::skip: test\n'
     ;;
 "--exact m::pass --nocapture")
     set -- $BOLERO_LIBFUZZER_ARGS
@@ -67,7 +70,7 @@ fn run_fuzzes_each_test_through_wrap() {
     let id = fs::read_to_string(r.join(".started")).unwrap();
     assert_eq!(
         fs::read_to_string(r.join(".tests")).unwrap(),
-        format!("# campaign {id}props/m__pass\nprops/m__fail\n")
+        format!("# campaign {id}props/m__pass\nprops/m__fail\nprops/m__skip\n")
     );
     // Each run's record names the campaign, for `prune` and `stats`.
     let record: serde_json::Value =
@@ -113,15 +116,16 @@ fn run_needs_the_campaign_settings_first() {
 
 /// A test binary without libtest's harness, as bolero's `check!()` in `main`
 /// behaves: asked by `CARGO_BOLERO_SELECT`, it prints its target and fuzzes
-/// nothing, whatever its arguments; run bare, it fuzzes.  It refuses the
+/// nothing, whatever its arguments (and, called from a helper of `main`,
+/// takes itself for a libtest test); run bare, it fuzzes.  It refuses the
 /// arguments and variables only a libtest test is run with.
 const NO_HARNESS: &str = r#"#!/bin/sh
 set -eu
 if [ "${CARGO_BOLERO_SELECT:-}" = all ]; then
-    printf '\n{"__bolero_target":"v0.5.0","exe":"%s","work_dir":"/w","package_name":"p","is_harnessed":false,"test_name":"fuzz_bytes"}\n' "$0"
+    printf '\n{"__bolero_target":"v0.5.0","exe":"%s","work_dir":"/w","package_name":"p","is_harnessed":true,"test_name":"fuzz_bytes"}\n' "$0"
     exit 0
 fi
-if [ $# -ne 0 ] || [ -n "${BOLERO_LIBTEST_HARNESS:-}${BOLERO_TEST_NAME:-}" ]; then
+if [ $# -ne 0 ] || [ -n "${BOLERO_TEST_NAME:-}" ] || [ "${BOLERO_LIBTEST_HARNESS:-0}" != 0 ]; then
     echo "run as a libtest test: $* ${BOLERO_TEST_NAME:-}" >&2
     exit 2
 fi
@@ -162,7 +166,9 @@ fn run_fuzzes_a_binary_without_a_harness_as_one_property() {
     let id = fs::read_to_string(r.join(".started")).unwrap();
     assert_eq!(
         fs::read_to_string(r.join(".tests")).unwrap(),
-        format!("# campaign {id}fuzz_bytes/fuzz_bytes\nprops/m__pass\nprops/m__fail\n")
+        format!(
+            "# campaign {id}fuzz_bytes/fuzz_bytes\nprops/m__pass\nprops/m__fail\nprops/m__skip\n"
+        )
     );
     let dir = r.join("fuzz_bytes/fuzz_bytes");
     assert_eq!(
@@ -184,6 +190,9 @@ set -eu
 case "$*" in
 "--list --format terse")
     printf 'm::slow_merge: test\n'
+    exit 0
+    ;;
+"--list --format terse --ignored")
     exit 0
     ;;
 esac
