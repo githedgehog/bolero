@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 
 /// A binary or test name as one directory name: every byte outside
 /// `A-Za-z0-9_.-` becomes `_`, as `tr -c 'A-Za-z0-9_.-' _` does, so a
-/// character of several bytes becomes several `_`.  Distinct names can share
-/// a slug; `id` keeps the original names.
+/// character of several bytes becomes several `_`.  A leading `.` becomes `_`
+/// too, and so does an empty name: `..` would leave the campaign root, and
+/// [`property_dirs`] skips dot directories.  Distinct names can share a slug;
+/// `list` refuses two that do, and the record keeps the original names.
 pub fn slug(name: &str) -> String {
-    name.bytes()
+    let slug: String = name
+        .bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
                 b as char
@@ -19,7 +22,12 @@ pub fn slug(name: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    match slug.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None if slug.is_empty() => "_".into(),
+        None => slug,
+    }
 }
 
 /// The property directories under a campaign root, as their keys
@@ -124,6 +132,11 @@ impl PropertyDir {
         self.0.join("corpus.merged")
     }
 
+    /// Where the old corpus waits while the merged one takes its place.
+    pub fn corpus_old(&self) -> PathBuf {
+        self.0.join("corpus.old")
+    }
+
     /// Where a merge that crashes writes its artifact: not among the
     /// property's, since the run itself passed.  Beside the corpus rather than
     /// in the system's temporary directory, so that whatever can reach the
@@ -215,5 +228,14 @@ mod tests {
         assert!(failing_inputs(&dir.path().join("missing"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn no_name_leaves_the_root_or_hides_in_it() {
+        assert_eq!(slug(".."), "_.");
+        assert_eq!(slug("."), "_");
+        assert_eq!(slug(".hidden"), "_hidden");
+        assert_eq!(slug(""), "_");
+        assert_eq!(slug("a..b"), "a..b");
     }
 }

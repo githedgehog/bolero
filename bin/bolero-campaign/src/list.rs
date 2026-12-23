@@ -17,7 +17,7 @@
 use crate::{campaign, layout::PropertyDir, process};
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -214,8 +214,16 @@ pub fn write(root: &Path, tests: &[(String, String)]) -> Result<()> {
         bail!("no tests listed; no test list written");
     }
     let mut text = format!("{CAMPAIGN}{}\n", campaign::required(root)?);
+    let mut named = HashMap::new();
     for (binary, test) in tests {
-        text += &PropertyDir::key(binary, test);
+        let key = PropertyDir::key(binary, test);
+        // They would fuzz into, and merge, one another's corpus.
+        if let Some((b, t)) = named.insert(key.clone(), (binary, test)) {
+            if (b, t) != (binary, test) {
+                bail!("{b} {t} and {binary} {test} would share the directory {key}; rename one");
+            }
+        }
+        text += &key;
         text.push('\n');
     }
     campaign::write_whole(&tests_file(root), &text)?;

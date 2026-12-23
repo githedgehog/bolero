@@ -111,6 +111,19 @@ fn list_refuses_an_empty_or_failed_list() {
     assert!(!root.path().join(".tests").exists());
 }
 
+/// `a::b` and `a__b` have one directory between them.
+#[test]
+fn list_refuses_tests_that_would_share_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root_str(root.path());
+    start(root.path());
+    let out = tool(&["list", r, "--", "printf", "c a::b\\nc a__b\\n"], &[]);
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("c a::b and c a__b"), "{error}");
+    assert!(!root.path().join(".tests").exists());
+}
+
 #[test]
 fn prune_drops_what_the_list_no_longer_names() {
     let root = tempfile::tempdir().unwrap();

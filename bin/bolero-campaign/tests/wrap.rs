@@ -197,3 +197,43 @@ fn without_a_runner_it_refuses() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("NEXTEST_BINARY_ID"));
 }
+
+/// Without `list` to refuse them, the second of two tests with one directory
+/// between them must not fuzz into the first's corpus.
+#[test]
+fn a_directory_belongs_to_one_test_in_a_campaign() {
+    let root = tempfile::tempdir().unwrap();
+    let start = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+            .arg("start")
+            .arg(root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let other = [("NEXTEST_TEST_NAME", "m__prop")];
+    start();
+    assert!(wrap(root.path(), &[]).status.success());
+    let out = wrap(root.path(), &other);
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("would share the directory"), "{error}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert_eq!(record(&dir)["test"], "m::prop");
+    // In the next campaign it may be a renamed test, which keeps the corpus.
+    start();
+    assert!(wrap(root.path(), &other).status.success());
+}
+
+/// Killed between a merge's two renames.
+#[test]
+fn a_corpus_set_aside_by_an_interrupted_merge_comes_back() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    fs::create_dir_all(dir.join("corpus.old")).unwrap();
+    fs::write(dir.join("corpus.old/kept"), "x").unwrap();
+    let out = wrap(root.path(), &[("FAKE_MERGE", "fail")]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("corpus/kept").exists());
+    assert!(!dir.join("corpus.old").exists());
+}

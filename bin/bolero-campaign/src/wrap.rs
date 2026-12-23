@@ -26,13 +26,13 @@ use crate::{
     budget::Budget,
     campaign,
     config::{Config, EngineKind},
-    engine::{count_files, Engine, LibFuzzer},
+    engine::{count_files, recover_corpus, Engine, LibFuzzer},
     layout::{failing_inputs, PropertyDir},
     process,
     record::{self, BudgetRecord, Exit, Merge, Record},
     runner,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
@@ -41,6 +41,24 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     let runner = runner::detect(|name| std::env::var(name).ok())?;
     let property = runner.property();
     let dir = PropertyDir::new(&config.root, &property.binary, &property.test);
+    let campaign = campaign::current(&config.root)?;
+    // `list` refuses names that share a directory, but not every campaign
+    // has a list.  A record from an earlier campaign may be a renamed test's.
+    if let Some(other) = Record::read(&dir)?.filter(|r| {
+        campaign.is_some()
+            && r.campaign == campaign
+            && (&r.binary, &r.test) != (&property.binary, &property.test)
+    }) {
+        bail!(
+            "{} {} and {} {} would share the directory {}; rename one",
+            other.binary,
+            other.test,
+            property.binary,
+            property.test,
+            PropertyDir::key(&property.binary, &property.test)
+        );
+    }
+    recover_corpus(&dir)?;
     for d in [dir.corpus(), dir.artifacts()] {
         fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
     }
@@ -63,7 +81,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     // the names and the budget.
     let mut record = Record {
         schema: record::SCHEMA,
-        campaign: campaign::current(&config.root)?,
+        campaign,
         binary: property.binary.clone(),
         test: property.test.clone(),
         runner: Some(runner.name().into()),

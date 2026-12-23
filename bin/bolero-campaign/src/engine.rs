@@ -147,8 +147,7 @@ impl Engine for LibFuzzer {
             if after == 0 {
                 return kept("the merge kept no inputs".into());
             }
-            remove_dir_if_present(&dir.corpus())?;
-            std::fs::rename(&merged, dir.corpus())?;
+            replace_corpus(dir)?;
             Ok(Merge::Merged {
                 before,
                 after,
@@ -176,6 +175,43 @@ fn merge_succeeded(log: &str) -> bool {
         }
         rest.starts_with("MERGE-OUTER: successful")
     })
+}
+
+/// Puts `corpus.merged` in the corpus's place.  The old corpus steps aside
+/// first and goes last, so that a whole one is there at every step:
+/// [`recover_corpus`] finds it if this is cut short.
+fn replace_corpus(dir: &PropertyDir) -> Result<()> {
+    let (corpus, old, merged) = (dir.corpus(), dir.corpus_old(), dir.merged());
+    remove_dir_if_present(&old)?;
+    std::fs::rename(&corpus, &old)
+        .with_context(|| format!("setting aside {}", corpus.display()))?;
+    if let Err(error) = std::fs::rename(&merged, &corpus) {
+        std::fs::rename(&old, &corpus).with_context(|| {
+            format!(
+                "restoring the corpus from {}, where it is still",
+                old.display()
+            )
+        })?;
+        return Err(error).with_context(|| format!("replacing {}", corpus.display()));
+    }
+    // The merged corpus is in place, whatever becomes of the old one.
+    let _ = remove_dir_if_present(&old);
+    Ok(())
+}
+
+/// Finishes or undoes what an interrupted [`replace_corpus`] left.  Before
+/// anything creates the corpus directory.
+pub fn recover_corpus(dir: &PropertyDir) -> Result<()> {
+    let (corpus, old) = (dir.corpus(), dir.corpus_old());
+    if !old.exists() {
+        return Ok(());
+    }
+    if count_files(&corpus)? > 0 {
+        return remove_dir_if_present(&old);
+    }
+    remove_dir_if_present(&corpus)?;
+    std::fs::rename(&old, &corpus)
+        .with_context(|| format!("restoring the corpus from {}", old.display()))
 }
 
 fn remove_dir_if_present(path: &Path) -> Result<()> {
@@ -263,6 +299,54 @@ mod tests {
             reason: Reason::Uniform,
         };
         assert!(engine.fuzz_env(&dir, &budget).is_err());
+    }
+
+    /// A property directory with the named corpora, an input named after
+    /// each in it; none for an empty one, written `name/`.
+    fn corpora(names: &[&str]) -> (tempfile::TempDir, PropertyDir) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = PropertyDir::new(root.path(), "b", "t");
+        for name in names {
+            let bare = name.trim_end_matches('/');
+            let path = dir.corpus().with_file_name(bare);
+            std::fs::create_dir_all(&path).unwrap();
+            if bare == *name {
+                std::fs::write(path.join(name), "x").unwrap();
+            }
+        }
+        (root, dir)
+    }
+
+    #[test]
+    fn a_merged_corpus_takes_the_old_ones_place() {
+        let (_root, dir) = corpora(&["corpus", "corpus.merged"]);
+        replace_corpus(&dir).unwrap();
+        assert!(dir.corpus().join("corpus.merged").exists());
+        assert!(!dir.corpus().join("corpus").exists());
+        assert!(!dir.corpus_old().exists() && !dir.merged().exists());
+    }
+
+    #[test]
+    fn a_corpus_that_cannot_be_replaced_stays() {
+        let (_root, dir) = corpora(&["corpus"]);
+        assert!(replace_corpus(&dir).is_err());
+        assert!(dir.corpus().join("corpus").exists());
+    }
+
+    /// Every state a kill can leave `replace_corpus` in.
+    #[test]
+    fn an_interrupted_replacement_keeps_a_whole_corpus() {
+        for (left, kept) in [
+            (&["corpus", "corpus.merged"][..], "corpus"),
+            (&["corpus.old", "corpus.merged"], "corpus.old"),
+            (&["corpus/", "corpus.old"], "corpus.old"),
+            (&["corpus", "corpus.old"], "corpus"),
+        ] {
+            let (_root, dir) = corpora(left);
+            recover_corpus(&dir).unwrap();
+            assert!(dir.corpus().join(kept).exists(), "{left:?}");
+            assert!(!dir.corpus_old().exists(), "{left:?}");
+        }
     }
 
     #[test]
