@@ -36,6 +36,7 @@ pub mod fuzzer {
 
         // added by bolero-fixes.patch
         fn BoleroLibFuzzerSetObserver(observer: Option<extern "C" fn(c_int, *const Stats)>);
+        fn BoleroLibFuzzerCheckpoint();
     }
 
     type TestFn<'a> = &'a mut dyn FnMut(&[u8]);
@@ -64,19 +65,69 @@ pub mod fuzzer {
     /// bolero-fixes.patch passes these two to the relaunch. Without them, a
     /// libtest harness relaunched runs every test in the binary rather than
     /// this one, and a merge then measures the wrong target. Whoever already
-    /// set them, such as cargo-bolero, keeps its values.
+    /// set one, such as cargo-bolero, keeps its value; `BOLERO_LIBTEST_HARNESS`
+    /// set to `0` or to nothing says there is no harness, as in the patch.
     pub(crate) fn relaunch_env(
         harnessed: bool,
         target: &str,
-        is_set: impl Fn(&str) -> bool,
+        lookup: impl Fn(&str) -> Option<String>,
     ) -> Vec<(&'static str, String)> {
-        if !harnessed || is_set("BOLERO_LIBTEST_HARNESS") {
+        let harnessed = match lookup("BOLERO_LIBTEST_HARNESS").as_deref() {
+            Some("" | "0") => false,
+            Some(_) => true,
+            None => harnessed,
+        };
+        if !harnessed {
             return vec![];
         }
-        vec![
-            ("BOLERO_LIBTEST_HARNESS", "1".to_string()),
-            ("BOLERO_TEST_NAME", target.to_string()),
+        [
+            ("BOLERO_LIBTEST_HARNESS", "1"),
+            ("BOLERO_TEST_NAME", target),
         ]
+        .into_iter()
+        .filter(|(name, _)| lookup(name).is_none())
+        .map(|(name, value)| (name, value.to_string()))
+        .collect()
+    }
+
+    /// The name libtest knows a harnessed target's test by. The function the
+    /// target is in may be a helper of the test, whose name runs no test at
+    /// all; libtest names the thread that a test runs on after it. With one
+    /// test thread it is the main thread, but a test run alone is named in the
+    /// arguments.
+    pub(crate) fn libtest_name(
+        thread: Option<&str>,
+        args: impl Iterator<Item = String>,
+    ) -> Option<String> {
+        if let Some(name) = thread.filter(|name| *name != "main") {
+            return Some(name.to_string());
+        }
+        let args: Vec<_> = args.skip(1).collect();
+        if !args.iter().any(|arg| arg == "--exact") {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                // The options of libtest that take a value.
+                "--test-threads" | "--skip" | "--format" | "--color" | "--logfile"
+                | "--shuffle-seed" | "-Z" => {
+                    args.next();
+                }
+                arg if arg.starts_with('-') => {}
+                arg => names.push(arg),
+            }
+        }
+        match names[..] {
+            [name] => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Publishes a report before the process aborts on a failed input.
+    fn checkpoint() {
+        unsafe { BoleroLibFuzzerCheckpoint() }
     }
 
     /// One fuzzer, and so one run, per process.
@@ -105,7 +156,12 @@ pub mod fuzzer {
             stopped_on_plateau: stats.stopped_on_plateau(),
         };
         match event {
-            Event::Inited => recorder.start(&stats.snapshot()),
+            // Published at once: a run that fails within a second would
+            // otherwise leave no report, or one that says it never fuzzed.
+            Event::Inited => {
+                recorder.start(&stats.snapshot());
+                recorder.checkpoint(&stats.snapshot(), totals()).publish();
+            }
             Event::New | Event::Reduce => recorder.progress(&stats.snapshot()),
             Event::Pulse => recorder.checkpoint(&stats.snapshot(), totals()).publish(),
             Event::Done => recorder.finish(&stats.snapshot(), totals()).publish(),
@@ -155,6 +211,7 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
+                        checkpoint();
                         eprintln!("test failed; shrinking input...");
 
                         let shrunken = test.shrink(slice.to_vec(), None, options);
@@ -248,6 +305,7 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
+                        checkpoint();
                         // No shrinking in scoped mode: set the Failure phase and replay
                         // the same input so the application can capture diagnostic
                         // output, then invoke the failure callback before aborting.
@@ -360,9 +418,10 @@ pub mod fuzzer {
             (recursion_level + 1).to_string(),
         );
 
-        for (name, value) in
-            relaunch_env(harnessed, &target, |name| std::env::var_os(name).is_some())
-        {
+        let test = libtest_name(std::thread::current().name(), std::env::args());
+        for (name, value) in relaunch_env(harnessed, test.as_deref().unwrap_or(&target), |name| {
+            std::env::var(name).ok()
+        }) {
             std::env::set_var(name, value);
         }
 
@@ -398,12 +457,12 @@ pub mod fuzzer {
 
     #[cfg(test)]
     mod tests {
-        use super::relaunch_env;
+        use super::{libtest_name, relaunch_env};
 
         #[test]
         fn a_harnessed_target_is_named_to_its_relaunch() {
             assert_eq!(
-                relaunch_env(true, "a::b::fuzz", |_| false),
+                relaunch_env(true, "a::b::fuzz", |_| None),
                 vec![
                     ("BOLERO_LIBTEST_HARNESS", "1".to_string()),
                     ("BOLERO_TEST_NAME", "a::b::fuzz".to_string()),
@@ -413,15 +472,48 @@ pub mod fuzzer {
 
         #[test]
         fn an_unharnessed_target_needs_nothing() {
-            assert!(relaunch_env(false, "a::b::fuzz", |_| false).is_empty());
+            assert!(relaunch_env(false, "a::b::fuzz", |_| None).is_empty());
         }
 
         #[test]
         fn variables_set_already_are_kept() {
-            assert!(
-                relaunch_env(true, "a::b::fuzz", |name| name == "BOLERO_LIBTEST_HARNESS")
-                    .is_empty()
+            let set = |harness: Option<&'static str>, test: Option<&'static str>| {
+                relaunch_env(true, "a::b::fuzz", |name| {
+                    let value = match name {
+                        "BOLERO_LIBTEST_HARNESS" => harness,
+                        _ => test,
+                    };
+                    value.map(str::to_string)
+                })
+            };
+            assert!(set(Some("1"), Some("other")).is_empty());
+            assert_eq!(
+                set(None, Some("other")),
+                vec![("BOLERO_LIBTEST_HARNESS", "1".to_string())]
             );
+            assert_eq!(
+                set(Some("1"), None),
+                vec![("BOLERO_TEST_NAME", "a::b::fuzz".to_string())]
+            );
+            // As cargo-bolero says that there is no harness.
+            assert!(set(Some("0"), None).is_empty());
+            assert!(set(Some(""), None).is_empty());
+        }
+
+        #[test]
+        fn a_test_is_named_by_its_thread_or_the_arguments() {
+            let name = |thread, args: &str| {
+                libtest_name(thread, args.split(' ').map(str::to_string)).unwrap_or_default()
+            };
+            assert_eq!(name(Some("m::t"), "bin"), "m::t");
+            assert_eq!(name(Some("main"), "bin --exact m::t --nocapture"), "m::t");
+            assert_eq!(
+                name(Some("main"), "bin m::t --test-threads 1 --exact"),
+                "m::t"
+            );
+            assert_eq!(name(Some("main"), "bin m::t"), "");
+            assert_eq!(name(Some("main"), "bin --exact a b"), "");
+            assert_eq!(name(None, "bin"), "");
         }
     }
 

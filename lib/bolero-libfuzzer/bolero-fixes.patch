@@ -1,8 +1,15 @@
 diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
-index f653fe3..678573e 100644
 --- libfuzzer/FuzzerCommand.h
 +++ b/libfuzzer/FuzzerCommand.h
-@@ -135,23 +135,69 @@ public:
+@@ -16,6 +16,7 @@
+ #include "FuzzerIO.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+@@ -135,23 +136,70 @@ public:
    // Sets whether to redirect the command's stderr to its stdout.
    void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
  
@@ -74,7 +81,8 @@ index f653fe3..678573e 100644
  private:
 +  // The test a libtest-harnessed target relaunches, or null.
 +  static const char *harnessedTestName() {
-+    if (!std::getenv("BOLERO_LIBTEST_HARNESS"))
++    const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
++    if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
 +      return nullptr;
 +    return std::getenv("BOLERO_TEST_NAME");
 +  }
@@ -115,7 +123,15 @@ diff -ruNp libfuzzer/FuzzerFlags.def b/libfuzzer/FuzzerFlags.def
 diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
-@@ -105,6 +105,9 @@ private:
+@@ -89,6 +89,7 @@ public:
+   void HandleMalloc(size_t Size);
+   static void MaybeExitGracefully();
+   std::string WriteToOutputCorpus(const Unit &U);
++  void BoleroCheckpoint();
+ 
+ private:
+   void AlarmCallback();
+@@ -105,6 +106,9 @@ private:
                    size_t Features = 0);
    void PrintStatusForNewUnit(const Unit &U, const char *Text);
    void CheckExitOnSrcPosOrItem();
@@ -125,7 +141,7 @@ diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
  
    static void StaticDeathCallback();
    void DumpCurrentUnit(const char *Prefix);
-@@ -121,6 +124,14 @@ private:
+@@ -121,6 +125,14 @@ private:
    size_t NumberOfNewUnitsAdded = 0;
  
    size_t LastCorpusUpdateRun = 0;
@@ -143,7 +159,7 @@ diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 --- libfuzzer/FuzzerLoop.cpp
 +++ b/libfuzzer/FuzzerLoop.cpp
-@@ -45,6 +45,93 @@ bool RunningUserCallback = false;
+@@ -45,6 +45,95 @@ bool RunningUserCallback = false;
  // Only one Fuzzer per process.
  static Fuzzer *F;
  
@@ -216,6 +232,8 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  NotifyBoleroObserver(kBoleroPulse);
 +}
 +
++void Fuzzer::BoleroCheckpoint() { NotifyBoleroObserver(kBoleroPulse); }
++
 +// bolero: edge coverage has not grown for -plateau_doublings doublings of the
 +// executions since the seed corpus, and there have been -plateau_min_runs of
 +// them.  Coverage grows in a few discrete steps, so this counts executions
@@ -237,7 +255,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  // Leak detection is expensive, so we first check if there were more mallocs
  // than frees (using the sanitizer malloc hooks) and only then try to call lsan.
  struct MallocFreeTracer {
-@@ -665,6 +752,11 @@ void Fuzzer::ReportNewCoverage(InputInfo
+@@ -665,6 +754,11 @@ void Fuzzer::ReportNewCoverage(InputInfo
    NumberOfNewUnitsAdded++;
    CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
    LastCorpusUpdateRun = TotalNumberOfRuns;
@@ -249,7 +267,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  }
  
  // Tries detecting a memory leak on the particular input that we have just
-@@ -829,10 +921,15 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -829,10 +923,15 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
        CheckExitOnSrcPosOrItem();
        TryDetectingAMemoryLeak(U.data(), U.size(),
                                /*DuringInitialCorpusExecution*/ true);
@@ -265,7 +283,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    if (!Options.FocusFunction.empty()) {
      Printf("INFO: %zd/%zd inputs touch the focus function\n",
             Corpus.NumInputsThatTouchFocusFunction(), Corpus.size());
-@@ -877,6 +974,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -877,6 +976,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
        break;
      if (TimedOut())
        break;
@@ -281,7 +299,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  
      // Update TmpMaxMutationLen
      if (Options.LenControl) {
-@@ -893,11 +999,13 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -893,11 +1001,13 @@ void Fuzzer::Loop(std::vector<SizedFile>
  
      // Perform several mutations and runs.
      MutateAndTestOne();
@@ -295,7 +313,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    MD.PrintRecommendedDictionary();
  }
  
-@@ -922,6 +1030,13 @@ void Fuzzer::MinimizeCrashLoop(const Uni
+@@ -922,6 +1032,21 @@ void Fuzzer::MinimizeCrashLoop(const Uni
  
  extern "C" {
  
@@ -304,6 +322,14 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +ATTRIBUTE_INTERFACE void
 +BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
 +  fuzzer::BoleroObserver = Observer;
++}
++
++// bolero: tell the observer how the run stands, as a pulse does, before the
++// target aborts on an input: the last pulse may be a second old, or there may
++// have been none.  Only from the target itself, not from a signal handler.
++ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
++  if (fuzzer::F)
++    fuzzer::F->BoleroCheckpoint();
 +}
 +
  ATTRIBUTE_INTERFACE size_t

@@ -89,6 +89,7 @@ public:
   void HandleMalloc(size_t Size);
   static void MaybeExitGracefully();
   std::string WriteToOutputCorpus(const Unit &U);
+  void BoleroCheckpoint();
 
 private:
   void AlarmCallback();

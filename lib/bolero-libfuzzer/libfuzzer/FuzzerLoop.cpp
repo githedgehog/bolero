@@ -114,6 +114,8 @@ void Fuzzer::BoleroPulse() {
   NotifyBoleroObserver(kBoleroPulse);
 }
 
+void Fuzzer::BoleroCheckpoint() { NotifyBoleroObserver(kBoleroPulse); }
+
 // bolero: edge coverage has not grown for -plateau_doublings doublings of the
 // executions since the seed corpus, and there have been -plateau_min_runs of
 // them.  Coverage grows in a few discrete steps, so this counts executions
@@ -1035,6 +1037,14 @@ extern "C" {
 ATTRIBUTE_INTERFACE void
 BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
   fuzzer::BoleroObserver = Observer;
+}
+
+// bolero: tell the observer how the run stands, as a pulse does, before the
+// target aborts on an input: the last pulse may be a second old, or there may
+// have been none.  Only from the target itself, not from a signal handler.
+ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
+  if (fuzzer::F)
+    fuzzer::F->BoleroCheckpoint();
 }
 
 ATTRIBUTE_INTERFACE size_t

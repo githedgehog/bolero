@@ -16,6 +16,7 @@
 #include "FuzzerIO.h"
 
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -193,7 +194,8 @@ public:
 private:
   // The test a libtest-harnessed target relaunches, or null.
   static const char *harnessedTestName() {
-    if (!std::getenv("BOLERO_LIBTEST_HARNESS"))
+    const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
+    if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
       return nullptr;
     return std::getenv("BOLERO_TEST_NAME");
   }
