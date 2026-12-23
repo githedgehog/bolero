@@ -122,10 +122,24 @@ pub fn main(args: &[OsString]) -> Result<u8> {
         .to_str()
         .context("the campaign root is not UTF-8")?
         .to_string();
+    // The wrappers run where this does, so a path that is relative here names
+    // the same file to them; they do not know that, and refuse one.
+    let calibrated = match std::env::var(config::CALIBRATED) {
+        Ok(index) if !index.is_empty() => Some(
+            std::path::absolute(&index)
+                .context("finding the calibration")?
+                .to_str()
+                .context("the calibration's path is not UTF-8")?
+                .to_string(),
+        ),
+        _ => None,
+    };
     // Checked now, rather than once per test by each wrapper.
     let config = Config::from_lookup(|name| {
         if name == config::ROOT {
             Some(root_text.clone())
+        } else if name == config::CALIBRATED {
+            calibrated.clone()
         } else {
             std::env::var(name).ok()
         }
@@ -149,7 +163,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
 
     let total = tests.len();
     let results = each_test(tests, jobs, |test| {
-        let (outcome, took) = run_one(&exe, &root_text, test, limit)?;
+        let (outcome, took) = run_one(&exe, &root_text, calibrated.as_deref(), test, limit)?;
         report(outcome, took, test, "");
         Ok(outcome)
     })?;
@@ -243,6 +257,7 @@ pub fn exit_status(passed: usize, total: usize) -> u8 {
 fn run_one(
     exe: &std::path::Path,
     root: &str,
+    calibrated: Option<&str>,
     test: &Test,
     limit: Duration,
 ) -> Result<(Outcome, Duration)> {
@@ -256,6 +271,9 @@ fn run_one(
         Harness::None => {
             cmd.env(runner::HARNESS, "none");
         }
+    }
+    if let Some(index) = calibrated {
+        cmd.env(config::CALIBRATED, index);
     }
     cmd.env(config::ROOT, root)
         .env(config::ECHO, "0")

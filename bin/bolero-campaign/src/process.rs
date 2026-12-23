@@ -85,10 +85,20 @@ pub fn run_teed(
         echo.then(std::io::stderr),
     );
     let status = child.wait()?;
-    // A grandchild can keep the pipes open after the child exits; wait for
-    // them anyway, as a shell's tee would, so the logs are complete.
-    out.join().expect("tee thread")?;
-    err.join().expect("tee thread")?;
+    // What the child wrote is in the pipes, and soon in the logs.  A process it
+    // left behind can hold them open for as long as it lives, though: that one
+    // gets [`LEAK`], and its output after that is lost.
+    let deadline = Instant::now() + LEAK;
+    for tee in [out, err] {
+        while !tee.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if tee.is_finished() {
+            tee.join().expect("tee thread")?;
+        } else {
+            eprintln!("bolero-campaign: processes the test left behind still hold its output");
+        }
+    }
     Ok(status)
 }
 
@@ -120,7 +130,7 @@ fn tee(
 /// until a [`stop_signal`].  `None` if it ran out of time or was stopped.
 ///
 /// The command runs in a process group of its own, and the whole group is
-/// killed at the limit or the signal: libFuzzer's merge relaunches the test
+/// stopped at the limit or the signal: libFuzzer's merge relaunches the test
 /// binary, and the relaunch must not outlive it.
 pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Option<ExitStatus>> {
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
@@ -131,11 +141,7 @@ pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Optio
         .process_group(0)
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    wait_or_stop(
-        &mut child,
-        Instant::now().checked_add(limit),
-        Duration::ZERO,
-    )
+    wait_or_stop(&mut child, Instant::now().checked_add(limit), MERGE_GRACE)
 }
 
 /// How long [`run_limited`] gives a command between SIGTERM and SIGKILL.
@@ -156,20 +162,43 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<ExitStatu
     wait_or_stop(&mut child, Instant::now().checked_add(limit), GRACE)
 }
 
-/// How long [`run_captured`] waits, after its command exits, for processes it
-/// left behind to close its output.
-pub const LEAK: Duration = Duration::from_secs(1);
+/// How long the merge that [`run_logged`] runs gets to act on SIGTERM.  Less
+/// than [`GRACE`], which is all that this process gets itself.
+const MERGE_GRACE: Duration = Duration::from_secs(3);
+
+/// How long [`run_teed`] and [`run_captured`] wait, after their command exits,
+/// for processes it left behind to close its output.
+pub const LEAK: Duration = Duration::from_secs(2);
+
+/// A pipe's read and write ends, which no process started later inherits.
+fn pipe() -> std::io::Result<(File, File)> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe2(2) and pipe(2) fill `ends` with two new descriptors, which
+    // the Files below then own.
+    #[cfg(target_os = "linux")]
+    let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
+    if made != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (read, write) = unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) };
+    // Without pipe2, as on macOS, a process that another thread starts just
+    // now does inherit them; at worst its test waits [`LEAK`] for it.
+    #[cfg(not(target_os = "linux"))]
+    for end in ends {
+        // SAFETY: fcntl(2) on a descriptor that the Files above hold open.
+        if unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
 
 /// [`run_limited`], with `cmd`'s stdout and stderr together in one buffer,
 /// in the order the command wrote them.
 pub fn run_captured(mut cmd: Command, limit: Duration) -> Result<(Option<ExitStatus>, Vec<u8>)> {
-    let mut ends = [0; 2];
-    // SAFETY: pipe2(2) fills `ends` with two new descriptors, which the
-    // Files below then own.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("making a pipe");
-    }
-    let (mut read, write) = unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) };
+    let (mut read, write) = pipe().context("making a pipe")?;
     cmd.stdout(write.try_clone()?).stderr(write);
     let mut child = cmd
         .process_group(0)
@@ -191,8 +220,9 @@ pub fn run_captured(mut cmd: Command, limit: Duration) -> Result<(Option<ExitSta
     // A stopped command's group is gone, but one that exited may have left
     // processes behind holding the pipe open: they get [`LEAK`] to finish.
     let mut output = Vec::new();
+    let until = Instant::now() + LEAK;
     loop {
-        match received.recv_timeout(LEAK) {
+        match received.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(chunk) => output.extend(chunk),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -253,7 +283,7 @@ fn exited(child: &Child) -> bool {
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         ) == 0
-            && info.si_pid() != 0
+            && info.si_signo != 0
     }
 }
 
@@ -292,6 +322,29 @@ mod tests {
         let output = String::from_utf8_lossy(&output);
         assert!(output.starts_with("started\n"), "{output}");
         assert!(output.contains("still hold its output"), "{output}");
+    }
+
+    /// Even one that never stops writing.
+    #[test]
+    fn a_process_left_behind_cannot_hold_a_run_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, err) = (dir.path().join("out"), dir.path().join("err"));
+        let babble = "echo started; (for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 1; done) & exit 3";
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let status = run_teed(sh(babble), &out, &err, false).unwrap();
+                assert_eq!(exit_code(status), 3);
+            });
+            scope.spawn(|| {
+                let (status, _) = run_captured(sh(babble), Duration::MAX).unwrap();
+                assert_eq!(exit_code(status.unwrap()), 3);
+            });
+        });
+        assert!(start.elapsed() < LEAK * 3, "{:?}", start.elapsed());
+        assert!(std::fs::read_to_string(out)
+            .unwrap()
+            .starts_with("started\n"));
     }
 
     #[test]

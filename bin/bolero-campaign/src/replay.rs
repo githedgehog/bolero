@@ -6,7 +6,8 @@
 //! - `replay -- <command>...`: an ordinary test run's wrapper (nextest's
 //!   `run-wrapper`, say).  With `BOLERO_CAMPAIGN_REPLAY_ROOT` naming a
 //!   campaign root and a corpus there for the runner's test, the command runs
-//!   with `BOLERO_CORPUS_DIRS` set to it; otherwise it runs unchanged.  Either
+//!   with `BOLERO_CORPUS_DIRS` set to it; otherwise, or if that is set already
+//!   (to reproduce a crash, say), it runs unchanged.  Either
 //!   way the wrapper becomes the command, so the runner sees the test's own
 //!   exit.
 //! - `replay <root> [--jobs N] -- [<name>=]<test binary>...`: without
@@ -20,6 +21,7 @@
 //! How much of a corpus bolero replays is `BOLERO_CORPUS_REPLAY`'s business.
 
 use crate::{
+    engine::count_files,
     layout::PropertyDir,
     list::{self, Harness, Test},
     process,
@@ -50,9 +52,17 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     }
 }
 
-/// The corpus a campaign at `root` kept for a property, if it kept one.
+const CORPUS_DIRS: &str = "BOLERO_CORPUS_DIRS";
+
+/// The corpus a campaign at `root` kept for a property, if it kept one with
+/// inputs in it, and unless the caller names what to replay.
 fn kept_corpus(root: &Path, binary: &str, test: &str) -> Option<PathBuf> {
-    PropertyDir::new(root, binary, test).kept_corpus()
+    if std::env::var_os(CORPUS_DIRS).is_some_and(|dirs| !dirs.is_empty()) {
+        return None;
+    }
+    PropertyDir::new(root, binary, test)
+        .kept_corpus()
+        .filter(|corpus| inputs(corpus) > 0)
 }
 
 fn wrapper(command: &[OsString]) -> Result<u8> {
@@ -64,16 +74,10 @@ fn wrapper(command: &[OsString]) -> Result<u8> {
         if root.is_relative() {
             anyhow::bail!("{REPLAY_ROOT}={} is not an absolute path", root.display());
         }
-        if !root.is_dir() {
-            eprintln!(
-                "warning: bolero-campaign: no campaign to replay at {}",
-                root.display()
-            );
-        }
         let runner = runner::detect(|name| std::env::var(name).ok())?;
         let property = runner.property();
         if let Some(corpus) = kept_corpus(&root, &property.binary, &property.test) {
-            cmd.env("BOLERO_CORPUS_DIRS", corpus);
+            cmd.env(CORPUS_DIRS, corpus);
         }
     }
     let error = cmd.exec();
@@ -134,13 +138,13 @@ fn command(test: &Test, corpus: Option<&Path>) -> Command {
         cmd.args(["--exact", &test.name]);
     }
     if let Some(corpus) = corpus {
-        cmd.env("BOLERO_CORPUS_DIRS", corpus);
+        cmd.env(CORPUS_DIRS, corpus);
     }
     cmd.stdin(Stdio::null());
     cmd
 }
 
 /// How many inputs a corpus holds, for the record.
-fn inputs(corpus: &Path) -> usize {
-    std::fs::read_dir(corpus).map_or(0, |entries| entries.count())
+fn inputs(corpus: &Path) -> u64 {
+    count_files(corpus).unwrap_or(0)
 }

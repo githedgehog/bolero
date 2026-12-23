@@ -14,7 +14,12 @@
 //! A runner lists every test, not only the properties: nothing outside a test
 //! says whether it calls bolero.
 
-use crate::{campaign, layout::PropertyDir, process};
+use crate::{
+    campaign,
+    layout::{self, PropertyDir},
+    process,
+    record::Record,
+};
 use anyhow::{bail, Context, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,7 +42,7 @@ const CAMPAIGN: &str = "# campaign ";
 
 /// The directories the test list of the campaign `id` names; an error if the
 /// latest list is another campaign's, or there is none.
-pub fn required(root: &Path, id: &str) -> Result<HashSet<String>> {
+fn required(root: &Path, id: &str) -> Result<HashSet<String>> {
     match read(root)? {
         Some((Some(campaign), known)) if campaign == id && !known.is_empty() => Ok(known),
         _ => bail!(
@@ -45,6 +50,53 @@ pub fn required(root: &Path, id: &str) -> Result<HashSet<String>> {
             tests_file(root).display()
         ),
     }
+}
+
+/// A campaign that later ones may go by: see [`validated`].
+pub struct Validated {
+    /// The directories its test list names.
+    pub known: HashSet<String>,
+    /// How many tests ran.
+    pub ran: usize,
+}
+
+/// The latest campaign in `root`, if its test list is its own, some test ran
+/// (a wrapper that could not start its test does not count), and the list
+/// names every test that a wrapper ran for.  A list that misses one was made by
+/// another filter than the run, so what it does not name may well still exist.
+/// Changes nothing.
+pub fn validated(root: &Path) -> Result<Validated> {
+    let id = campaign::required(root)?;
+    let known = required(root, &id)?;
+    let mut ran = 0;
+    let mut unlisted = Vec::new();
+    for (key, dir) in layout::property_dirs(root)? {
+        let property = PropertyDir::at(dir);
+        let Some(record) = Record::read(&property)? else {
+            continue;
+        };
+        if record.campaign.as_ref() != Some(&id) {
+            continue;
+        }
+        // The record alone is written before the test starts.
+        if record.exit.is_some() || property.report().exists() {
+            ran += 1;
+        }
+        if !known.contains(&key) {
+            unlisted.push(key);
+        }
+    }
+    if ran == 0 {
+        bail!("no test ran in this campaign ({})", root.display());
+    }
+    if let Some(first) = unlisted.first() {
+        bail!(
+            "{} of the tests that ran are not in this campaign's test list ({}), {first} first",
+            unlisted.len(),
+            tests_file(root).display()
+        );
+    }
+    Ok(Validated { known, ran })
 }
 
 /// The latest test list under a campaign root: the campaign it was made for,

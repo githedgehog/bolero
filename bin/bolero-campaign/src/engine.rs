@@ -122,6 +122,8 @@ impl Engine for LibFuzzer {
         // `Runner::prepare`).
         runner.prepare(&mut cmd);
         cmd.env("BOLERO_LIBFUZZER_ARGS", self.merge_args(dir, limit)?);
+        // Whoever set it wants a report on the run, not on the merge.
+        cmd.env_remove("BOLERO_REPORT");
         let status = process::run_logged(cmd, &dir.merge_log(), limit)?;
         let result = (|| {
             // Keep the old corpus unless libFuzzer says the merge succeeded: a

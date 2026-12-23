@@ -43,6 +43,7 @@ const LATE_JUMP_SHARE: f64 = 0.5;
 /// The part of bolero's report (schema 2 or 3) read here.
 #[derive(Debug, Deserialize)]
 struct Report {
+    schema: u32,
     /// Schema 3; a schema 2 report is always final.
     #[serde(default = "yes", rename = "final")]
     is_final: bool,
@@ -167,12 +168,17 @@ impl Row {
         self.wrapped && self.exit.is_none() && self.source == Source::None
     }
 
-    /// Whether this campaign learned something about the property.
-    fn has_news(&self) -> bool {
-        !self.earlier
-            && (self.source != Source::None
-                || !self.failing.is_empty()
-                || self.exit.is_some_and(Exit::passed))
+    fn news(&self) -> News {
+        let passed = self.exit.is_some_and(Exit::passed);
+        if self.earlier {
+            News::Seen
+        } else if !self.failing.is_empty() || passed && self.counters.fuzz_execs != Some(0) {
+            News::Result
+        } else if passed {
+            News::Seen
+        } else {
+            News::None
+        }
     }
 }
 
@@ -182,9 +188,10 @@ fn round(v: f64, places: i32) -> f64 {
     (v * scale + 0.5).floor() / scale
 }
 
-/// The largest single edge increase in the final window of `runs`.
-fn late_jump(curve: &[(u64, u64)], runs: u64) -> u64 {
-    let from = (1.0 - LATE_JUMP_WINDOW) * runs as f64;
+/// The largest single edge increase in the final window of the executions
+/// after the seeds, from `start` to `end`.
+fn late_jump(curve: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    let from = end as f64 - LATE_JUMP_WINDOW * end.saturating_sub(start) as f64;
     curve
         .windows(2)
         .filter(|w| w[1].0 as f64 >= from)
@@ -244,7 +251,7 @@ fn from_report(r: &Report) -> (Counters, Source, Option<u64>) {
             _ => None,
         },
         last_edge_exec: r.last_edge_gain.as_ref().map(|g| g.runs),
-        late_jump: late_jump(&curve, r.end.runs),
+        late_jump: late_jump(&curve, r.start.runs, r.end.runs),
         features_start: r.start.features,
         features_end: r.end.features,
         valid_pct,
@@ -329,6 +336,11 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 None
             } else {
                 serde_json::from_str(&text)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r: Report| match r.schema {
+                        2 | 3 => Ok(r),
+                        other => bail!("schema {other} is neither 2 nor 3"),
+                    })
                     .map_err(|e| {
                         eprintln!(
                             "warning: bolero-campaign: skipping the report {}: {e}",
@@ -418,15 +430,26 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
     Ok((rows, rule))
 }
 
+/// What a row tells calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    /// This campaign fuzzed the property to the end, or found an input that
+    /// fails.
+    Result,
+    /// The property has run before, or only replayed its corpus: it is not
+    /// new, but nothing says that an earlier finding is gone.
+    Seen,
+    /// It was stopped, or failed without an input to show for it.
+    None,
+}
+
 /// A row as calibration keeps it.
 pub struct Line {
     /// The property's directory (see [`PropertyDir::key`]).
     pub key: String,
     /// The row in `stats.jsonl`.
     pub json: String,
-    /// Whether it says something that this campaign learned.
-    pub news: bool,
-    pub earlier: bool,
+    pub news: News,
 }
 
 /// What `stats.jsonl` holds, for calibration.
@@ -437,8 +460,7 @@ pub fn lines(root: &Path) -> Result<Vec<Line>> {
         .map(|row| Line {
             key: PropertyDir::key(&row.binary, &row.test),
             json: row.json(),
-            news: row.has_news(),
-            earlier: row.earlier,
+            news: row.news(),
         })
         .collect())
 }
@@ -874,7 +896,9 @@ mod tests {
     #[test]
     fn the_late_jump_is_the_largest_step_in_the_last_twentieth() {
         let curve = [(0, 10), (100, 20), (960, 25), (990, 40), (1000, 41)];
-        assert_eq!(late_jump(&curve, 1000), 15);
-        assert_eq!(late_jump(&curve[..2], 1000), 0);
+        assert_eq!(late_jump(&curve, 0, 1000), 15);
+        assert_eq!(late_jump(&curve[..2], 0, 1000), 0);
+        // Mostly seeds: 960 is early in what came after.
+        assert_eq!(late_jump(&[(950, 10), (960, 25), (1000, 26)], 950, 1000), 1);
     }
 }

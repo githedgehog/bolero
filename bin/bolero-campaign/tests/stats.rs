@@ -339,7 +339,7 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
     fs::write(r.join(".started"), "now\n").unwrap();
     fs::write(
         r.join(".tests"),
-        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\n",
+        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\nb/stopped\nb/replayed\nb/broken\n",
     )
     .unwrap();
     property(
@@ -350,6 +350,9 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
             r#"{"binary":"b","test":"ran","classes":["finding"]}
 {"binary":"b","test":"unreached","classes":["finding"]}
 {"binary":"b","test":"hung","classes":["finding"]}
+{"binary":"b","test":"stopped","classes":["finding"]}
+{"binary":"b","test":"replayed","classes":["finding"]}
+{"binary":"b","test":"broken","classes":[]}
 {"binary":"b","test":"deleted","classes":[]}
 "#,
         )],
@@ -365,7 +368,7 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
     let out = calibrate(r, &file);
     assert!(!out.status.success(), "{out:?}");
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("no property ran"), "{error}");
+    assert!(error.contains("no test ran"), "{error}");
     assert_eq!(fs::read_to_string(&file).unwrap(), before);
 
     property(
@@ -376,6 +379,44 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
             ("record.json", &record("now", "ran", 0, &[])),
         ],
     );
+    // Stopped just after its seeds; passed, but only replayed them; and failed
+    // on an input.
+    property(
+        r,
+        "b/stopped",
+        &[
+            ("report.json", &report(false, 10, 50)),
+            ("record.json", &record("now", "stopped", 72, &[])),
+        ],
+    );
+    property(
+        r,
+        "b/replayed",
+        &[
+            ("report.json", &report(true, 10, 50)),
+            ("record.json", &record("now", "replayed", 0, &[])),
+        ],
+    );
+    property(
+        r,
+        "b/broken",
+        &[
+            ("report.json", &report(false, 1_010, 55)),
+            ("artifacts/crash-1", "x"),
+            (
+                "record.json",
+                &found("now", "broken", 77, &[], &["crash-1"]),
+            ),
+        ],
+    );
+    // By a list that misses a test that ran, it would forget what it should not.
+    let tests = fs::read_to_string(r.join(".tests")).unwrap();
+    fs::write(r.join(".tests"), tests.replace("b/ran\n", "")).unwrap();
+    let out = calibrate(r, &file);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    fs::write(r.join(".tests"), tests).unwrap();
+
     let out = calibrate(r, &file);
     assert!(out.status.success(), "{out:?}");
     let rows: Vec<serde_json::Value> = fs::read_to_string(&file)
@@ -396,7 +437,25 @@ fn calibration_keeps_what_a_campaign_did_not_learn() {
         })
         .collect();
     // `fresh` never ran, so it stays new.
-    assert_eq!(kept, [("hung", true), ("ran", false), ("unreached", true)]);
+    assert_eq!(
+        kept,
+        [
+            ("broken", true),
+            ("hung", true),
+            ("ran", false),
+            ("replayed", true),
+            ("stopped", true),
+            ("unreached", true),
+        ]
+    );
+    // A file in the current directory has no directory to make.
+    let out = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .args(["calibrate".as_ref(), r.as_os_str(), "here.jsonl".as_ref()])
+        .current_dir(r)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(r.join("here.jsonl").exists());
 }
 
 /// One report that cannot be read costs only its own counters.

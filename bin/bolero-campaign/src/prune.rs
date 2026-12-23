@@ -20,7 +20,7 @@ use crate::{
     campaign,
     engine::recover_corpus,
     layout::{self, PropertyDir},
-    list,
+    list::{self, Validated},
     record::{Exit, Record},
 };
 use anyhow::{bail, Context, Result};
@@ -50,47 +50,29 @@ impl Pruned {
 }
 
 pub fn prune(root: &Path) -> Result<Pruned> {
+    // Everything is checked before anything is touched.
     let id = campaign::required(root)?;
-    let known = list::required(root, &id).context("not keeping this campaign's corpus")?;
-    let mut ran = 0;
+    let Validated { known, ran } =
+        list::validated(root).context("not pruning this campaign's corpora")?;
     let mut gone = Vec::new();
-    let mut unlisted = Vec::new();
     let mut idle = Vec::new();
     for (key, dir) in layout::property_dirs(root)? {
         let property = PropertyDir::at(dir.clone());
-        if !known.contains(&key) && !property.is_propertys(&key)? {
+        if !property.is_propertys(&key)? {
+            continue;
+        }
+        if !known.contains(&key) {
+            gone.push((key, dir));
             continue;
         }
         recover_corpus(&property)?;
-        let record =
-            Record::read(&property)?.filter(|r| r.campaign.as_deref() == Some(id.as_str()));
-        let now = record.is_some();
-        // The record alone is written before the test starts.
-        if record
-            .as_ref()
-            .is_some_and(|r| r.exit.is_some() || property.report().exists())
-        {
-            ran += 1;
-        }
-        if !known.contains(&key) {
-            if now {
-                unlisted.push(key.clone());
-            }
-            gone.push((key, dir));
-        } else if record.and_then(|r| r.exit).is_some_and(Exit::passed) && kept_nothing(&property)?
-        {
+        let passed = Record::read(&property)?
+            .filter(|r| r.campaign.as_deref() == Some(id.as_str()))
+            .and_then(|r| r.exit)
+            .is_some_and(Exit::passed);
+        if passed && kept_nothing(&property)? {
             idle.push(dir);
         }
-    }
-    if ran == 0 {
-        bail!("no test ran this campaign; not keeping its corpus");
-    }
-    if let Some(first) = unlisted.first() {
-        bail!(
-            "{} of the tests that ran are not in this campaign's test list ({}), {first} first; not pruning by it",
-            unlisted.len(),
-            list::tests_file(root).display()
-        );
     }
     for dir in gone.iter().map(|(_, dir)| dir).chain(&idle) {
         fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
@@ -258,6 +240,8 @@ mod tests {
             Record {
                 campaign,
                 exit,
+                binary: "b".into(),
+                test: key.trim_start_matches("b/").into(),
                 ..Record::default()
             }
             .write(&dir)
@@ -316,6 +300,42 @@ mod tests {
         assert!(r.join("b/old/corpus/input").exists());
     }
 
+    #[test]
+    fn a_refusal_changes_nothing() {
+        let root = campaign(&["b/kept"]);
+        let r = root.path();
+        let id = campaign::start(r).unwrap();
+        list(r, &id, &["b/kept"]);
+        fs::create_dir(r.join("b/kept/corpus.old")).unwrap();
+        fs::write(r.join("b/kept/corpus.old/only"), "x").unwrap();
+        assert!(refusal(r).contains("no test ran"));
+        assert!(r.join("b/kept/corpus.old/only").exists());
+    }
+
+    /// Without a record, what is in the directory must be the engine's.
+    #[test]
+    fn inputs_without_a_record_are_known_by_their_names() {
+        let root = campaign(&["b/kept", "b/old"]);
+        let r = root.path();
+        let sha1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        for file in [
+            format!("c/cached/corpus/{sha1}"),
+            "c/crashed/artifacts/crash-1".into(),
+            "c/notes/artifacts/notes.txt".into(),
+            "c/seeds/corpus/mine".into(),
+            format!("c/both/corpus/{sha1}"),
+            "c/both/artifacts/notes.txt".into(),
+        ] {
+            let path = r.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        assert_eq!(prune(r).unwrap().dropped, ["c/cached", "c/crashed"]);
+        assert!(r.join("c/notes/artifacts/notes.txt").exists());
+        assert!(r.join("c/seeds/corpus/mine").exists());
+        assert!(r.join("c/both/artifacts/notes.txt").exists());
+    }
+
     /// Every wrapper failed to start its test, so nothing shows that the list
     /// is of what runs.
     #[test]
@@ -367,9 +387,6 @@ mod tests {
     #[test]
     fn no_campaign_started_is_an_error() {
         let root = tempfile::tempdir().unwrap();
-        assert!(prune(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains(".started"));
+        assert!(format!("{:#}", prune(root.path()).unwrap_err()).contains(".started"));
     }
 }

@@ -147,7 +147,7 @@ fn prune_drops_what_the_list_no_longer_names() {
         fs::create_dir_all(r.join(dir).join("corpus")).unwrap();
         fs::write(r.join(dir).join("corpus/input"), "xy").unwrap();
         let record = serde_json::json!({
-            "schema": 1, "campaign": campaign, "binary": "b", "test": "t",
+            "schema": 1, "campaign": campaign, "binary": "b", "test": dir.trim_start_matches("b/"),
             "exit": {"code": 0},
         });
         fs::write(r.join(dir).join("record.json"), record.to_string()).unwrap();
@@ -180,6 +180,9 @@ fn replay_adds_the_kept_corpus() {
 
     let mut env = nextest.to_vec();
     env.push(("BOLERO_CAMPAIGN_REPLAY_ROOT", root_str(root.path())));
+    // An empty one has nothing to replay.
+    assert_eq!(tool(&show, &env).stdout, b"");
+    fs::write(corpus.join("input"), "x").unwrap();
     let out = tool(&show, &env);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
@@ -214,7 +217,10 @@ fn replay_adds_the_kept_corpus() {
         ],
     );
     assert!(out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no campaign to replay"));
+    // To reproduce a crash, one names its directory.
+    env[1] = ("NEXTEST_TEST_NAME", "m::a");
+    env.push(("BOLERO_CORPUS_DIRS", "/crashes"));
+    assert_eq!(tool(&show, &env).stdout, b"/crashes");
     // The command's status is the wrapper's.
     assert_eq!(
         tool(&["replay", "--", "sh", "-c", "exit 7"], &nextest)

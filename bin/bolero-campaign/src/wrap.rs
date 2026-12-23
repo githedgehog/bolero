@@ -90,7 +90,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     };
     // Written now, so that a wrapper killed with its property still leaves
     // the names and the budget.
-    let before = artifact_times(&dir)?;
+    let before = settled_artifact_times(&dir)?;
     let mut record = Record {
         schema: record::SCHEMA,
         campaign,
@@ -162,6 +162,24 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(process::exit_code(status))
+}
+
+/// [`artifact_times`] before a run, of files old enough that the run cannot
+/// write one again within a tick of the file system's clock (a second, on
+/// some), which would leave its time as it was.
+fn settled_artifact_times(dir: &PropertyDir) -> Result<BTreeMap<String, SystemTime>> {
+    const TICK: Duration = Duration::from_secs(2);
+    for (name, time) in artifact_times(dir)? {
+        if time.elapsed().is_ok_and(|age| age < TICK) {
+            let path = dir.artifacts().join(name);
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(time - TICK))
+                .with_context(|| format!("setting the time of {}", path.display()))?;
+        }
+    }
+    artifact_times(dir)
 }
 
 /// The inputs that failed, and when each was last written.

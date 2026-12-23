@@ -71,17 +71,21 @@ impl Config {
             0 => bail!("{name} is 0; it must be at least 1"),
             n => Ok(n),
         };
-        let root = PathBuf::from(required(ROOT)?);
-        // nextest runs each test in its package's directory, and each would
-        // have a root of its own.
-        if root.is_relative() {
-            bail!("{ROOT}={} is not an absolute path", root.display());
-        }
+        // nextest runs each test in its package's directory, where a relative
+        // path would name something else for each.
+        let absolute = |name: &str, value: String| {
+            let path = PathBuf::from(value);
+            if path.is_relative() {
+                bail!("{name}={} is not an absolute path", path.display());
+            }
+            Ok(path)
+        };
+        let root = absolute(ROOT, required(ROOT)?)?;
         let seconds = positive(SECONDS, required(SECONDS)?)?;
         let calibrated = match get(CALIBRATED) {
             None => None,
             Some(index) => Some((
-                PathBuf::from(index),
+                absolute(CALIBRATED, index)?,
                 positive(NEW_FACTOR, required(NEW_FACTOR)?)?,
             )),
         };
@@ -93,13 +97,27 @@ impl Config {
             None | Some("libfuzzer") => EngineKind::LibFuzzer,
             Some(other) => bail!("{ENGINE}={other:?}: the only engine so far is libfuzzer"),
         };
+        let libfuzzer_flags = get(LIBFUZZER_FLAGS).unwrap_or_default();
+        for flag in libfuzzer_flags.split(' ').filter(|f| !f.is_empty()) {
+            // The corpora are this tool's to name, and it has a corpus and a
+            // report for each run, not for several at once.
+            if !flag.starts_with('-') {
+                bail!("{LIBFUZZER_FLAGS}: {flag:?} is not a flag");
+            }
+            if ["-fork=", "-jobs=", "-workers=", "-merge="]
+                .iter()
+                .any(|f| flag.starts_with(f))
+            {
+                bail!("{LIBFUZZER_FLAGS}: {flag} is not for a campaign, which runs its tests in parallel and merges each corpus itself");
+            }
+        }
         Ok(Self {
             root,
             seconds,
             calibrated,
             merge_seconds,
             engine,
-            libfuzzer_flags: get(LIBFUZZER_FLAGS).unwrap_or_default(),
+            libfuzzer_flags,
             echo: get(ECHO).as_deref() != Some("0"),
         })
     }
@@ -165,6 +183,19 @@ mod tests {
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (ENGINE, "afl")]).contains("afl"));
         assert!(error(&[(ROOT, "c"), (SECONDS, "20")]).contains("not an absolute path"));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "0")]).contains("at least 1"));
+        let index = [
+            (ROOT, "/c"),
+            (SECONDS, "20"),
+            (CALIBRATED, "i"),
+            (NEW_FACTOR, "4"),
+        ];
+        assert!(error(&index).contains("not an absolute path"));
+        let flags = |flags| {
+            let vars = [(ROOT, "/c"), (SECONDS, "20"), (LIBFUZZER_FLAGS, flags)];
+            config(&vars).unwrap_err().to_string()
+        };
+        assert!(flags("-max_len=9 /corpus").contains("not a flag"));
+        assert!(flags("-fork=2").contains("not for a campaign"));
         let factor = [
             (ROOT, "/c"),
             (SECONDS, "20"),

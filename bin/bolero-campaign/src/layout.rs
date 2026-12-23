@@ -148,15 +148,27 @@ impl PropertyDir {
 
     /// Whether the directory, found under `key`, is certain to be a
     /// property's.  Its record says so, by the names that led to the key; or,
-    /// for a corpus restored without one, it holds inputs and nothing that
-    /// this tool did not name.
+    /// for a corpus restored without one, it holds inputs named as the engine
+    /// names them, and nothing else that this tool did not name.
     pub fn is_propertys(&self, key: &str) -> anyhow::Result<bool> {
         if let Some(record) = Record::read(self)? {
             if Self::key(&record.binary, &record.test) == key {
                 return Ok(true);
             }
         }
-        if self.kept_corpus().is_none() && !self.artifacts().is_dir() {
+        let mut inputs = 0;
+        for dir in [self.corpus(), self.corpus_old(), self.artifacts()] {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir)? {
+                if !is_engines(&entry?.file_name().to_string_lossy()) {
+                    return Ok(false);
+                }
+                inputs += 1;
+            }
+        }
+        if inputs == 0 {
             return Ok(false);
         }
         let known = self.names();
@@ -214,6 +226,15 @@ impl PropertyDir {
             self.legacy_minimized(),
         ]
     }
+}
+
+/// Whether libFuzzer names files so: an input by its SHA-1, an artifact by what
+/// went wrong.
+fn is_engines(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        || ["crash-", "leak-", "oom-", "slow-unit-", "timeout-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// The files in an artifact directory that failed, sorted by name: all but
