@@ -61,15 +61,18 @@ int ExecuteCommand(const Command &Cmd) {
   posix_spawn_file_actions_t Actions;
   if (posix_spawn_file_actions_init(&Actions))
     return 127;
+  int Err = 0;
   if (Cmd.hasOutputFile())
-    posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO,
-                                     Cmd.getOutputFile().c_str(),
-                                     O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (Cmd.isOutAndErrCombined())
-    posix_spawn_file_actions_adddup2(&Actions, STDOUT_FILENO, STDERR_FILENO);
+    Err = posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO,
+                                           Cmd.getOutputFile().c_str(),
+                                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (!Err && Cmd.isOutAndErrCombined())
+    Err = posix_spawn_file_actions_adddup2(&Actions, STDOUT_FILENO,
+                                           STDERR_FILENO);
   pid_t Pid;
-  int Err = posix_spawnp(&Pid, Argv[0].c_str(), &Actions, nullptr,
-                         ArgvPtrs.data(), EnvPtrs.data());
+  if (!Err)
+    Err = posix_spawnp(&Pid, Argv[0].c_str(), &Actions, nullptr,
+                       ArgvPtrs.data(), EnvPtrs.data());
   posix_spawn_file_actions_destroy(&Actions);
   if (Err) {
     Printf("ERROR: could not start %s: %s\n", Argv[0].c_str(), strerror(Err));

@@ -18,6 +18,9 @@ lib = ["bolero-engine"]
 [dependencies]
 bolero-engine = { version = "0.14.0", path = "../bolero-engine", features = ["cache"], optional = true }
 
+[dev-dependencies]
+bolero-engine = { path = "../bolero-engine", features = ["any"] }
+
 [build-dependencies]
 cc = "1.5"
 

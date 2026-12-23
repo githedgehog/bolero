@@ -81,13 +81,15 @@ impl TargetLocation {
     }
 
     fn print(&self) {
+        // The binary may run without its sources, from an archive say; whoever
+        // only wants the target's name can do without the directory too.
         println!(
             r#"
 {{"__bolero_target":"v0.5.0","exe":{:?},"work_dir":{:?},"package_name":{:?},"is_harnessed":{:?},"test_name":{:?}}}"#,
             ::std::env::current_exe()
                 .expect("valid current_exe")
                 .display(),
-            self.work_dir().expect("valid work_dir").display(),
+            self.work_dir().unwrap_or_default().display(),
             self.package_name,
             self.is_harnessed(),
             self.item_path(),

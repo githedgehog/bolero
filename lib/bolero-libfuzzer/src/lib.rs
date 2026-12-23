@@ -85,23 +85,29 @@ pub mod fuzzer {
             ("BOLERO_TEST_NAME", target),
         ]
         .into_iter()
-        .filter(|(name, _)| lookup(name).is_none())
+        .filter(|(name, _)| lookup(name).filter(|v| !v.is_empty()).is_none())
         .map(|(name, value)| (name, value.to_string()))
         .collect()
     }
 
     /// The name libtest knows a harnessed target's test by. The function the
     /// target is in may be a helper of the test, whose name runs no test at
-    /// all; libtest names the thread that a test runs on after it. With one
-    /// test thread it is the main thread, but a test run alone is named in the
-    /// arguments.
+    /// all. A test run alone is named in the arguments. Failing that, libtest
+    /// names the thread that a test runs on after it, unless it is the main
+    /// one; but a test may start threads, and name them, itself.
     pub(crate) fn libtest_name(
         thread: Option<&str>,
         args: impl Iterator<Item = String>,
     ) -> Option<String> {
-        if let Some(name) = thread.filter(|name| *name != "main") {
-            return Some(name.to_string());
-        }
+        exact_name(args).or_else(|| {
+            thread
+                .filter(|name| *name != "main")
+                .map(ToString::to_string)
+        })
+    }
+
+    /// The one test that libtest's arguments name, if they do.
+    fn exact_name(args: impl Iterator<Item = String>) -> Option<String> {
         let args: Vec<_> = args.skip(1).collect();
         if !args.iter().any(|arg| arg == "--exact") {
             return None;
@@ -495,6 +501,7 @@ pub mod fuzzer {
                 set(Some("1"), None),
                 vec![("BOLERO_TEST_NAME", "a::b::fuzz".to_string())]
             );
+            assert_eq!(set(Some("1"), Some("")), set(Some("1"), None));
             // As cargo-bolero says that there is no harness.
             assert!(set(Some("0"), None).is_empty());
             assert!(set(Some(""), None).is_empty());
@@ -514,6 +521,8 @@ pub mod fuzzer {
             assert_eq!(name(Some("main"), "bin m::t"), "");
             assert_eq!(name(Some("main"), "bin --exact a b"), "");
             assert_eq!(name(None, "bin"), "");
+            // The test runs the target on a thread of its own.
+            assert_eq!(name(Some("worker"), "bin --exact m::t"), "m::t");
         }
     }
 

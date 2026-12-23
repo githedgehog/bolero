@@ -422,12 +422,26 @@ impl Report {
 
     /// Writes the report to `path` through a sibling file renamed over it, so
     /// that a reader, or a run killed mid-write, never leaves half a report.
+    /// A symlink stays, and what it names is replaced; what is not a file, such
+    /// as `/dev/stdout`, is written to as it is.
     #[cfg(not(kani))]
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = self.to_json() + "\n";
+        let path = match std::fs::metadata(path) {
+            Ok(there) if !there.is_file() => {
+                use std::io::Write;
+                return std::fs::File::options()
+                    .write(true)
+                    .open(path)?
+                    .write_all(text.as_bytes());
+            }
+            Ok(_) => path.canonicalize()?,
+            Err(_) => path.to_path_buf(),
+        };
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
         let partial = std::path::PathBuf::from(partial);
-        std::fs::write(&partial, self.to_json() + "\n")?;
+        std::fs::write(&partial, text)?;
         std::fs::rename(&partial, path)
     }
 
@@ -855,6 +869,19 @@ mod tests {
             .contains(r#""final":true"#));
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 1, "{left:?}");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let report = recorder.checkpoint(&snap(200, 1, 50, 80), totals());
+            report.write_to(&link).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(r#""final":false"#));
+            // Not a file, and in a directory that takes no `.partial`.
+            report.write_to(std::path::Path::new("/dev/null")).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

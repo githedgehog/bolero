@@ -197,7 +197,8 @@ private:
     const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
     if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
       return nullptr;
-    return std::getenv("BOLERO_TEST_NAME");
+    const char *TestName = std::getenv("BOLERO_TEST_NAME");
+    return TestName && *TestName ? TestName : nullptr;
   }
 
   Command(Command &&Other) = delete;

@@ -82,9 +82,10 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
     return;
   BoleroLibFuzzerStats S;
   S.Runs = TotalNumberOfRuns;
-  S.ElapsedMicros =
-      duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
-          .count();
+  // Not negative, though the system's clock may be set back.
+  S.ElapsedMicros = std::max<int64_t>(
+      0, duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
+             .count());
   S.Cov = TPC.GetTotalPCCoverage();
   S.Features = Corpus.NumFeatures();
   S.CorpusUnits = Corpus.NumActiveUnits();
