@@ -67,6 +67,26 @@ fn arg(path: &Path) -> Result<String> {
     Ok(s.to_string())
 }
 
+impl LibFuzzer {
+    /// `BOLERO_LIBFUZZER_ARGS` for a merge of the corpus in `dir` that may
+    /// take `limit`.
+    ///
+    /// libFuzzer's merge ignores `-max_total_time`; it checks the time only
+    /// while replaying seeds and fuzzing.  The flag is there for whatever
+    /// runs the property, which may have to size a deadline of its own: n-vm
+    /// reads it to decide how long the VM a property runs in may live, and
+    /// without it gives a merge only the VM's fixed allowance.
+    fn merge_args(&self, dir: &PropertyDir, limit: Duration) -> Result<String> {
+        Ok(self.args(&[
+            "-merge=1".to_string(),
+            format!("-max_total_time={}", limit.as_secs()),
+            format!("-artifact_prefix={}/", arg(&dir.merge_artifacts())?),
+            arg(&dir.merged())?,
+            arg(&dir.corpus())?,
+        ]))
+    }
+}
+
 impl Engine for LibFuzzer {
     fn name(&self) -> &'static str {
         "libfuzzer"
@@ -90,23 +110,18 @@ impl Engine for LibFuzzer {
     ) -> Result<Merge> {
         let started = Instant::now();
         let merged = dir.merged();
+        let scratch = dir.merge_artifacts();
+        // Left behind by a merge that was killed, if anything.
         remove_dir_if_present(&merged)?;
+        remove_dir_if_present(&scratch)?;
         std::fs::create_dir(&merged)?;
-        // A merge that crashes writes its artifact here, not among the
-        // property's: the run itself passed.
-        let scratch = scratch_dir()?;
+        std::fs::create_dir(&scratch)?;
         let before = count_files(&dir.corpus())?;
+        let mut cmd = process::command(command)?;
         // The runner names the test to libFuzzer's relaunch (see
         // `Runner::prepare`).
-        let args = self.args(&[
-            "-merge=1".to_string(),
-            format!("-artifact_prefix={}/", arg(&scratch)?),
-            arg(&merged)?,
-            arg(&dir.corpus())?,
-        ]);
-        let mut cmd = process::command(command)?;
         runner.prepare(&mut cmd);
-        cmd.env("BOLERO_LIBFUZZER_ARGS", args);
+        cmd.env("BOLERO_LIBFUZZER_ARGS", self.merge_args(dir, limit)?);
         let status = process::run_logged(cmd, &dir.merge_log(), limit)?;
         let result = (|| {
             // Keep the old corpus unless libFuzzer says the merge succeeded: a
@@ -172,19 +187,6 @@ fn remove_dir_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn scratch_dir() -> Result<std::path::PathBuf> {
-    let base = std::env::temp_dir();
-    for n in 0u32.. {
-        let dir = base.join(format!("bolero-campaign-{}-{n}", std::process::id()));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
-        }
-    }
-    unreachable!()
-}
-
 /// Files under `dir`, at any depth; 0 if it does not exist.
 pub fn count_files(dir: &Path) -> Result<u64> {
     let entries = match std::fs::read_dir(dir) {
@@ -235,6 +237,19 @@ mod tests {
         assert!(bare.fuzz_env(&dir, &budget).unwrap()[0]
             .1
             .starts_with("-max_total_time"));
+    }
+
+    #[test]
+    fn a_merge_declares_its_limit_and_keeps_its_artifacts_beside_the_corpus() {
+        let engine = LibFuzzer {
+            flags: "-max_len=4096".into(),
+        };
+        let dir = PropertyDir::new(Path::new("/c"), "b", "t");
+        assert_eq!(
+            engine.merge_args(&dir, Duration::from_secs(600)).unwrap(),
+            "-max_len=4096 -merge=1 -max_total_time=600 \
+             -artifact_prefix=/c/b/t/merge.artifacts/ /c/b/t/corpus.merged /c/b/t/corpus"
+        );
     }
 
     #[test]

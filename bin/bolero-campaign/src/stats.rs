@@ -133,6 +133,8 @@ struct Row {
     merged_from: Option<f64>,
     merged_to: Option<f64>,
     merge_s: Option<f64>,
+    /// Why the merge left the corpus as it was, when it did.
+    merge_kept: Option<String>,
     artifacts: u64,
     source: Source,
     counters: Counters,
@@ -235,6 +237,11 @@ fn classify(row: &Row, seed_corpus: Option<u64>) -> Vec<&'static str> {
     }
     if row.source == Source::Checkpoint {
         classes.push("unfinished");
+    }
+    // Its corpus stays as large as the run left it, and the next run replays
+    // all of it.
+    if row.merge_kept.is_some() {
+        classes.push("merge-kept");
     }
     // The time limit runs from the start of seed replay, so a large corpus of
     // slow inputs can leave none of the budget for fuzzing.
@@ -432,6 +439,10 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 ),
                 _ => (None, None, None),
             };
+            let merge_kept = match record.merge {
+                Some(Merge::Kept { reason }) => Some(reason),
+                _ => None,
+            };
             let mut row = Row {
                 binary: Some(record.binary)
                     .filter(|s| !s.is_empty())
@@ -444,6 +455,7 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 merged_from,
                 merged_to,
                 merge_s,
+                merge_kept,
                 artifacts,
                 source,
                 counters,
@@ -500,7 +512,7 @@ fn js_number(f: f64) -> String {
 
 impl Row {
     /// The keys of `stats.jsonl`, in its order.
-    const JSON_KEYS: [&'static str; 28] = [
+    const JSON_KEYS: [&'static str; 29] = [
         "binary",
         "test",
         "budget_s",
@@ -508,6 +520,7 @@ impl Row {
         "merged_from",
         "merged_to",
         "merge_s",
+        "merge_kept",
         "artifacts",
         "source",
         "verdict",
@@ -532,7 +545,7 @@ impl Row {
     ];
 
     /// The columns of `stats.tsv`, in its order.
-    const COLUMNS: [&'static str; 28] = [
+    const COLUMNS: [&'static str; 29] = [
         "binary",
         "test",
         "source",
@@ -558,6 +571,7 @@ impl Row {
         "merged_from",
         "merged_to",
         "merge_s",
+        "merge_kept",
         "slowest_unit_s",
         "peak_rss_mb",
         "artifacts",
@@ -575,6 +589,7 @@ impl Row {
             "merged_from" => float(self.merged_from),
             "merged_to" => float(self.merged_to),
             "merge_s" => float(self.merge_s),
+            "merge_kept" => self.merge_kept.as_deref().map_or(Cell::Null, Cell::Str),
             "artifacts" => Cell::Int(self.artifacts as i64),
             "source" => Cell::Str(self.source.as_str()),
             "verdict" => c.verdict.as_deref().map_or(Cell::Null, Cell::Str),
@@ -656,6 +671,7 @@ fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
         "finding",
         "no-report",
         "unfinished",
+        "merge-kept",
         "replay-only",
         "slow",
         "low-valid",
@@ -720,6 +736,17 @@ fn summary(rows: &[Row], top: usize, rule: Option<&str>) -> String {
                 "execs {} findings {}",
                 n(r.get("execs")),
                 n(r.get("artifacts"))
+            )
+        },
+    );
+    section(
+        "merge-kept: the merge failed and left the corpus whole; see its merge.log",
+        count("merge-kept"),
+        &|r| {
+            format!(
+                "corpus {}: {}",
+                n(r.get("corpus")),
+                r.merge_kept.as_deref().unwrap_or("")
             )
         },
     );

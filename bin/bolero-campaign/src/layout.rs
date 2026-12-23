@@ -124,6 +124,15 @@ impl PropertyDir {
         self.0.join("corpus.merged")
     }
 
+    /// Where a merge that crashes writes its artifact: not among the
+    /// property's, since the run itself passed.  Beside the corpus rather than
+    /// in the system's temporary directory, so that whatever can reach the
+    /// corpus can reach this too -- a VM guest, say, which sees the
+    /// directories the merge's arguments name and little else.
+    pub fn merge_artifacts(&self) -> PathBuf {
+        self.0.join("merge.artifacts")
+    }
+
     pub fn stderr_log(&self) -> PathBuf {
         self.0.join("stderr.log")
     }
