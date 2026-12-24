@@ -21,8 +21,8 @@ pub(crate) fn test(selection: &Selection, test_args: &test::Args) -> Result<()> 
     let corpus_dir = test_args
         .corpus_dir
         .clone()
-        .unwrap_or_else(|| test_target.default_corpus_dir());
-    let afl_state = test_target.workdir().join("afl_state");
+        .map_or_else(|| test_target.default_corpus_dir(), Ok)?;
+    let afl_state = test_target.workdir()?.join("afl_state");
 
     fs::create_dir_all(&afl_state)?;
     fs::create_dir_all(&corpus_dir)?;

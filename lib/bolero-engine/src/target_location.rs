@@ -81,13 +81,15 @@ impl TargetLocation {
     }
 
     fn print(&self) {
+        // Archived binaries can list targets without the source tree.
+        // An empty work_dir tells callers the directory is unavailable.
         println!(
             r#"
 {{"__bolero_target":"v0.5.0","exe":{:?},"work_dir":{:?},"package_name":{:?},"is_harnessed":{:?},"test_name":{:?}}}"#,
             ::std::env::current_exe()
                 .expect("valid current_exe")
                 .display(),
-            self.work_dir().expect("valid work_dir").display(),
+            self.work_dir().unwrap_or_default().display(),
             self.package_name,
             self.is_harnessed(),
             self.item_path(),
