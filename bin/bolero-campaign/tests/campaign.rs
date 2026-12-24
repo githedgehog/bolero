@@ -1,4 +1,4 @@
-//! `list` and `prune` end to end.
+//! `list`, `prune` and `replay` end to end.
 
 use std::{
     fs,
@@ -115,6 +115,103 @@ fn prune_drops_what_the_list_no_longer_names() {
     assert!(!r.join("b/gone").exists());
     let summary = String::from_utf8_lossy(&out.stdout);
     assert!(summary.contains("1 corpora, 1 inputs"), "{summary}");
+}
+
+#[test]
+fn replay_adds_the_kept_corpus() {
+    let root = tempfile::tempdir().unwrap();
+    let corpus = root.path().join("my-crate__fuzz/m__a/corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let show = [
+        "replay",
+        "--",
+        "sh",
+        "-c",
+        "printf %s \"$BOLERO_CORPUS_DIRS\"",
+    ];
+    let nextest = [
+        ("NEXTEST_BINARY_ID", "my-crate::fuzz"),
+        ("NEXTEST_TEST_NAME", "m::a"),
+    ];
+
+    let mut env = nextest.to_vec();
+    env.push(("BOLERO_CAMPAIGN_REPLAY_ROOT", root_str(root.path())));
+    // An empty corpus supplies no inputs.
+    assert_eq!(tool(&show, &env).stdout, b"");
+    fs::write(corpus.join("input"), "x").unwrap();
+    let out = tool(&show, &env);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        corpus.to_str().unwrap()
+    );
+    // An interrupted merge left the corpus in `corpus.old`.
+    let old = corpus.with_extension("old");
+    fs::rename(&corpus, &old).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        old.to_str().unwrap()
+    );
+
+    // Fall back to `corpus.old` even if an empty `corpus` now exists.
+    fs::create_dir(&corpus).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        old.to_str().unwrap()
+    );
+
+    // Bolero skips hidden files and follows symlinks to files.
+    fs::write(corpus.join(".gitkeep"), "").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        old.to_str().unwrap()
+    );
+    std::os::unix::fs::symlink(old.join("input"), corpus.join("link")).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&tool(&show, &env).stdout),
+        corpus.to_str().unwrap()
+    );
+
+    // Without a corpus for the test, or without a root, it runs unchanged.
+    env[1] = ("NEXTEST_TEST_NAME", "m::b");
+    assert_eq!(tool(&show, &env).stdout, b"");
+    assert_eq!(tool(&show, &nextest).stdout, b"");
+    // A relative root would resolve differently in each package.
+    let out = tool(
+        &show,
+        &[nextest[0], nextest[1], ("BOLERO_CAMPAIGN_REPLAY_ROOT", "c")],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    // A missing root still allows the wrapped test to run.
+    let out = tool(
+        &show,
+        &[
+            nextest[0],
+            nextest[1],
+            ("BOLERO_CAMPAIGN_REPLAY_ROOT", "/none/c"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    // An explicit crash directory takes precedence.
+    env[1] = ("NEXTEST_TEST_NAME", "m::a");
+    env.push(("BOLERO_CORPUS_DIRS", "/crashes"));
+    assert_eq!(tool(&show, &env).stdout, b"/crashes");
+    // This override also works outside a test runner.
+    assert_eq!(tool(&show, &env[2..]).stdout, b"/crashes");
+    // A path containing the list separator cannot be encoded.
+    let odd = root.path().join("a:b");
+    fs::create_dir_all(odd.join("my-crate__fuzz/m__a/corpus")).unwrap();
+    fs::write(odd.join("my-crate__fuzz/m__a/corpus/input"), "x").unwrap();
+    let odd = ("BOLERO_CAMPAIGN_REPLAY_ROOT", root_str(&odd));
+    let out = tool(&show, &[nextest[0], nextest[1], odd]);
+    assert!(!out.status.success(), "{out:?}");
+    // The command's status is the wrapper's.
+    assert_eq!(
+        tool(&["replay", "--", "sh", "-c", "exit 7"], &nextest)
+            .status
+            .code(),
+        Some(7)
+    );
 }
 
 /// CI may ask cargo for colours everywhere.

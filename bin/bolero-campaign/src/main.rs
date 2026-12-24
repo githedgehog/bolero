@@ -20,6 +20,8 @@
 //!   cleans up passing tests that kept no inputs or report.
 //! - `calibrate <root> <file> [--whole-suite]` updates the budget index for
 //!   later campaigns.
+//! - `replay -- <command>...` wraps an ordinary test with its saved corpus
+//!   under `BOLERO_CAMPAIGN_REPLAY_ROOT`.
 
 mod budget;
 mod calibrate;
@@ -31,6 +33,7 @@ mod list;
 mod process;
 mod prune;
 mod record;
+mod replay;
 mod runner;
 mod stats;
 mod wrap;
@@ -42,7 +45,8 @@ const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign stats <campaign root> [--top N]
        bolero-campaign list <campaign root> -- <command> [<arg>...]
        bolero-campaign prune <campaign root> [--whole-suite]
-       bolero-campaign calibrate <campaign root> <calibration file> [--whole-suite]";
+       bolero-campaign calibrate <campaign root> <calibration file> [--whole-suite]
+       bolero-campaign replay -- <command> [<arg>...]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -53,6 +57,7 @@ fn main() -> ExitCode {
         },
         Some("start") => campaign::main(&args[1..]),
         Some("stats") => stats::main(&args[1..]),
+        Some("replay") => replay::main(&args[1..]),
         Some("list") => list::main(&args[1..]),
         Some("calibrate") => calibrate::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
