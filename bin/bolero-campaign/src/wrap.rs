@@ -21,13 +21,20 @@ use crate::{
     campaign,
     config::{Config, EngineKind},
     engine::{count_files, recover_corpus, Engine, LibFuzzer},
-    layout::PropertyDir,
+    layout::{failing_inputs, PropertyDir},
     process,
     record::{self, BudgetRecord, Exit, Merge, Record},
     runner,
 };
 use anyhow::{bail, Context, Result};
-use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ffi::{CString, OsString},
+    fs,
+    os::unix::{ffi::OsStrExt, process::ExitStatusExt},
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
     process::catch_stop_signals();
@@ -38,9 +45,10 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     // Hold the lock across both the read and write phases.
     let _lock = dir.lock()?;
     let campaign = campaign::current(&config.root)?;
+    let last = Record::read(&dir)?.filter(|r| campaign.is_some() && r.campaign == campaign);
     // A test may have been renamed since the previous campaign.
-    if let Some(other) = Record::read(&dir)?
-        .filter(|r| campaign.is_some() && r.campaign == campaign)
+    if let Some(other) = last
+        .as_ref()
         .filter(|r| (&r.binary, &r.test) != (&property.binary, &property.test))
     {
         bail!(
@@ -52,6 +60,11 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             PropertyDir::key(&property.binary, &property.test)
         );
     }
+    // Preserve findings across retries in the same campaign.
+    let found = match &last {
+        Some(record) => record.failing(&dir)?,
+        None => Vec::new(),
+    };
     // Validate settings before clearing the previous run's records.
     let budget = Budget::choose(&config);
     let engine: Box<dyn Engine> = match config.engine {
@@ -83,6 +96,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
 
     // Record the names and budget even if the wrapper later dies with its
     // child.
+    let before = settled_artifact_times(&dir)?;
     let mut record = Record {
         schema: record::SCHEMA,
         campaign,
@@ -94,6 +108,12 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             seconds: budget.seconds,
             reason: budget.reason.as_str().into(),
         }),
+        artifacts_before: before
+            .keys()
+            .filter(|name| !found.contains(name))
+            .cloned()
+            .collect(),
+        findings: None,
         exit: None,
         merge: None,
     };
@@ -107,6 +127,15 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         (None, Some(signal)) => Exit::Signal(signal),
         (None, None) => Exit::Code(-1),
     });
+    // libFuzzer can overwrite an existing artifact when the same input fails
+    // again. Compare modification times as well as names.
+    record.findings = Some(
+        artifact_times(&dir)?
+            .into_iter()
+            .filter(|(name, time)| found.contains(name) || before.get(name) != Some(time))
+            .map(|(name, _)| name)
+            .collect(),
+    );
     record.write(&dir)?;
 
     // Even a replay-only pass may have a nonempty corpus to merge.
@@ -135,6 +164,54 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(process::exit_code(status))
+}
+
+/// Captures pre-run timestamps. Try to age recent artifacts so a rewrite
+/// changes the timestamp even on filesystems with coarse clocks.
+fn settled_artifact_times(dir: &PropertyDir) -> Result<BTreeMap<String, SystemTime>> {
+    const TICK: Duration = Duration::from_secs(2);
+    let now = SystemTime::now();
+    for (name, time) in artifact_times(dir)? {
+        // A restored cache can contain timestamps from a clock ahead of ours.
+        if now.duration_since(time).map_or(true, |age| age < TICK) {
+            // If we cannot adjust the time, a same-tick rewrite may go
+            // undetected. The exit status still records the failure.
+            let _ = set_modified(&dir.artifacts().join(name), now - TICK);
+        }
+    }
+    artifact_times(dir)
+}
+
+/// Changes the timestamp by path so the owner can update a read-only artifact
+/// without opening it for writing.
+fn set_modified(path: &Path, time: SystemTime) -> Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH)?;
+    // SAFETY: a zeroed timespec is a valid one, and both are filled in below.
+    let mut times: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+    times[0].tv_nsec = libc::UTIME_OMIT;
+    times[1].tv_sec = since.as_secs().try_into()?;
+    // Nanoseconds fit even in a 32-bit C long.
+    times[1].tv_nsec = since.subsec_nanos() as _;
+    // SAFETY: utimensat(2) only reads the path and the two times.
+    if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// The inputs that failed, and when each was last written.
+fn artifact_times(dir: &PropertyDir) -> Result<BTreeMap<String, SystemTime>> {
+    failing_inputs(&dir.artifacts())?
+        .into_iter()
+        .map(|name| {
+            let path = dir.artifacts().join(&name);
+            let time = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .with_context(|| format!("reading {}", path.display()))?;
+            Ok((name, time))
+        })
+        .collect()
 }
 
 /// A warning on stderr; an annotation when GitHub Actions runs us.

@@ -2,7 +2,7 @@
 //! and budget survive an interruption. It replaces the record atomically after
 //! the test and again after any merge.
 
-use crate::layout::PropertyDir;
+use crate::layout::{failing_inputs, PropertyDir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -23,6 +23,14 @@ pub struct Record {
     pub runner: Option<String>,
     pub engine: Option<String>,
     pub budget: Option<BudgetRecord>,
+    /// Pre-existing failure artifacts, excluding findings from earlier attempts
+    /// in this campaign.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts_before: Vec<String>,
+    /// Failure artifacts created or overwritten during this run, including
+    /// earlier attempts in the same campaign. `None` until the run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Vec<String>>,
     /// How the property's process ended; `None` while it runs, or if the
     /// wrapper was killed with it.
     pub exit: Option<Exit>,
@@ -66,6 +74,17 @@ impl std::fmt::Display for Exit {
 }
 
 impl Record {
+    /// Returns findings still present on disk. For interrupted runs without a
+    /// final list, use filenames absent from [`Self::artifacts_before`].
+    pub fn failing(&self, dir: &PropertyDir) -> Result<Vec<String>> {
+        let mut names = failing_inputs(&dir.artifacts())?;
+        names.retain(|name| match &self.findings {
+            Some(findings) => findings.contains(name),
+            None => !self.artifacts_before.contains(name),
+        });
+        Ok(names)
+    }
+
     /// Replaces `record.json` in `dir`.
     pub fn write(&self, dir: &PropertyDir) -> Result<()> {
         let (path, partial) = (dir.record(), dir.record_partial());
@@ -120,6 +139,8 @@ mod tests {
                 seconds: 10,
                 reason: "known".into(),
             }),
+            artifacts_before: Vec::new(),
+            findings: Some(vec!["crash-2".into()]),
             exit: Some(Exit::Signal(9)),
             merge: Some(Merge::Kept {
                 reason: "the merge ran out of time".into(),
@@ -132,7 +153,7 @@ mod tests {
             "{\"schema\":1,\"campaign\":\"c1\",\"binary\":\"my-crate::fuzz\",\"test\":\"m::prop\",\
              \"runner\":\"nextest\",\"engine\":\"libfuzzer\",\
              \"budget\":{\"seconds\":10,\"reason\":\"known\"},\
-             \"exit\":{\"signal\":9},\
+             \"findings\":[\"crash-2\"],\"exit\":{\"signal\":9},\
              \"merge\":{\"outcome\":\"kept\",\"reason\":\"the merge ran out of time\"}}\n"
         );
         assert_eq!(Record::read(&dir).unwrap(), Some(record));

@@ -4,7 +4,7 @@
 use std::{fs, path::Path, process::Command};
 
 /// Fuzzing adds three inputs to the corpus and writes a report. `FAKE_EXIT`
-/// sets the exit code.
+/// sets the exit code. `FAKE_CRASH` names the failure artifact.
 ///
 /// A merge keeps one input. Set `FAKE_MERGE` to `fail` for a nonzero exit,
 /// `crash` for a failure artifact or `again` for a successful retry.
@@ -32,6 +32,7 @@ case " $BOLERO_LIBFUZZER_ARGS " in
     echo "threads: $RUST_TEST_THREADS"
     echo "fuzzing" >&2
     for f in a b c; do echo "$f" > "$last/$f"; done
+    if [ -n "${FAKE_CRASH:-}" ]; then echo x > "$last/../artifacts/$FAKE_CRASH"; fi
     echo '{"final":true}' > "$BOLERO_REPORT"
     exit "${FAKE_EXIT:-0}"
     ;;
@@ -215,6 +216,45 @@ fn start(root: &Path) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// Distinguish findings from this campaign from older artifacts.
+#[test]
+fn a_finding_is_an_artifact_that_the_campaign_wrote() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let dir = r.join("my-crate__fuzz/m__prop");
+    let findings = |env: &[(&str, &str)]| {
+        wrap(r, env);
+        record(&dir)["findings"].clone()
+    };
+    let crash = |name| [("FAKE_EXIT", "77"), ("FAKE_CRASH", name)];
+    start(r);
+    assert_eq!(findings(&crash("crash-1")), serde_json::json!(["crash-1"]));
+    // Retries retain earlier findings from the same campaign.
+    assert_eq!(findings(&[]), serde_json::json!(["crash-1"]));
+    assert_eq!(
+        findings(&crash("crash-2")),
+        serde_json::json!(["crash-1", "crash-2"])
+    );
+    // The next campaign counts only artifacts it creates or overwrites.
+    start(r);
+    assert_eq!(findings(&[("FAKE_EXIT", "101")]), serde_json::json!([]));
+    start(r);
+    assert_eq!(findings(&crash("crash-2")), serde_json::json!(["crash-2"]));
+    // A read-only artifact with a future timestamp must not block the next run.
+    let old = dir.join("artifacts/crash-1");
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .append(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+    start(r);
+    assert_eq!(findings(&[]), serde_json::json!([]));
+    assert!(fs::metadata(&old).unwrap().modified().unwrap() < ahead);
 }
 
 /// libFuzzer can skip a crashing input and still report success.
