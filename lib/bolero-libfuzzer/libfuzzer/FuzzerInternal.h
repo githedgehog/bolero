@@ -89,6 +89,7 @@ public:
   void HandleMalloc(size_t Size);
   static void MaybeExitGracefully();
   std::string WriteToOutputCorpus(const Unit &U);
+  void BoleroCheckpoint();
 
 private:
   void AlarmCallback();
@@ -106,6 +107,7 @@ private:
   void PrintStatusForNewUnit(const Unit &U, const char *Text);
   void CheckExitOnSrcPosOrItem();
   void NotifyBoleroObserver(int Event);
+  void BoleroPulse();
   bool BoleroPlateaued() const;
 
   static void StaticDeathCallback();
@@ -129,6 +131,11 @@ private:
   size_t BoleroLastEdgeRun = 0;
   size_t BoleroLastEdges = 0;
   bool BoleroStoppedOnPlateau = false;
+  // bolero: Earliest time for the next periodic checkpoint.
+  std::chrono::steady_clock::time_point BoleroNextPulse;
+  // bolero: Restrict failure checkpoints to fuzzing runs. Standalone replay
+  // and merge also execute the target and must preserve any previous report.
+  bool BoleroLooping = false;
 
   bool HasMoreMallocsThanFrees = false;
   size_t NumberOfLeakDetectionAttempts = 0;

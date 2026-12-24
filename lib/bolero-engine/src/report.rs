@@ -11,6 +11,11 @@
 //! a [`Report`], which [`Report::publish`] prints a warning for, if the run
 //! warrants one, and writes as JSON to the file named by [`REPORT_ENV`].
 //!
+//! Periodic [`Recorder::checkpoint`] reports preserve progress if a run crashes
+//! or times out. They carry `final: false` until the final report replaces them.
+//! File replacement is normally atomic. The in-place fallback described in
+//! [`Report::write_to`] can expose partial JSON.
+//!
 //! Engines that cannot watch progress from inside the test process (AFL and
 //! honggfuzz keep their counters in a separate fuzzer process) simply never
 //! create a recorder, and so publish nothing.  Tooling reads a missing report
@@ -36,6 +41,8 @@ use core::fmt::{self, Write as _};
 /// Reopen the path to read each update. Writers normally replace the file
 /// atomically. Workers sharing a path publish independent reports, so the
 /// last replacement wins.
+///
+/// Pipes and streams such as `/dev/stdout` receive only the final report.
 ///
 /// An interrupted write can leave a sibling file named
 /// `<name>.<pid>-<n>.partial`. Long filenames use `report` as the prefix.
@@ -194,6 +201,26 @@ impl Recorder {
         }
     }
 
+    /// Snapshot progress without modifying the recorder. Before
+    /// [`start`](Self::start), use `now` as the start and set `seeding`.
+    pub fn checkpoint(&self, now: &Snapshot, totals: Totals) -> Report {
+        let mut trajectory = self.trajectory.clone();
+        if trajectory.last() != Some(&Point::from(now)) {
+            trajectory.push(now.into());
+        }
+        let mut report = Report::new(
+            self.engine,
+            self.target.clone(),
+            self.start.unwrap_or(*now),
+            *now,
+            trajectory,
+            totals,
+        );
+        report.is_final = false;
+        report.seeding = self.start.is_none();
+        report
+    }
+
     /// The run is over.  A recorder that was never started treats the end as
     /// the start, so a report is still produced.
     pub fn finish(&mut self, end: &Snapshot, totals: Totals) -> Report {
@@ -245,7 +272,7 @@ pub struct Gain {
     pub micros: u64,
 }
 
-/// Everything known about a finished run.
+/// A snapshot of an ongoing or completed run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub engine: &'static str,
@@ -259,7 +286,13 @@ pub struct Report {
     pub totals: Totals,
     pub last_edge_gain: Option<Gain>,
     pub last_feature_gain: Option<Gain>,
+    /// Coverage assessment at the time of this report.
     pub verdict: Verdict,
+    /// True for a completed run. A checkpoint can outlive the process
+    /// if the run crashes or is killed.
+    pub is_final: bool,
+    /// The run was still replaying its seed corpus.
+    pub seeding: bool,
 }
 
 /// A path that refers to an open file descriptor.
@@ -343,6 +376,8 @@ impl Report {
             last_edge_gain,
             last_feature_gain,
             verdict,
+            is_final: true,
+            seeding: false,
         }
     }
 
@@ -419,20 +454,29 @@ impl Report {
         }
     }
 
-    /// Print any coverage warning and write JSON if [`REPORT_ENV`] is set.
-    /// Write errors produce a warning and the run continues.
+    /// Publish a checkpoint or final report if [`REPORT_ENV`] is set.
+    /// Only final reports emit coverage warnings. Write errors produce
+    /// a warning and the run continues.
     ///
     /// Kani proofs exclude environment and file access.
     #[cfg(not(kani))]
     pub fn publish(&self) {
-        if let Some(warning) = self.warning() {
-            eprintln!("{warning}");
+        use core::sync::atomic::{AtomicBool, Ordering};
+        if self.is_final {
+            if let Some(warning) = self.warning() {
+                eprintln!("{warning}");
+            }
         }
         let Some(path) = std::env::var_os(REPORT_ENV) else {
             return;
         };
         let path = std::path::Path::new(&path);
         if let Err(error) = self.write_to(path) {
+            // Warn on the first failed checkpoint and any failed final write.
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if WARNED.swap(true, Ordering::Relaxed) && !self.is_final {
+                return;
+            }
             eprintln!(
                 "WARNING: bolero: could not write the report to {}: {error}",
                 path.display()
@@ -445,6 +489,8 @@ impl Report {
     /// Normally a unique sibling file replaces the destination atomically.
     /// If replacement is unavailable, an in-place write may expose partial
     /// JSON. Pipes and streams such as `/dev/stdout` receive direct writes.
+    /// Skip checkpoints for these destinations because reopening a pipe
+    /// after its reader exits can block indefinitely.
     #[cfg(not(kani))]
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
@@ -454,6 +500,9 @@ impl Report {
         loop {
             #[cfg(unix)]
             if let Some(stream) = Stream::named_by(&path) {
+                if !self.is_final {
+                    return Ok(());
+                }
                 // What the process has printed so far comes first.
                 let _ = std::io::stdout().flush();
                 return stream.open(&path)?.write_all(text.as_bytes());
@@ -488,6 +537,9 @@ impl Report {
                 return Err(std::io::ErrorKind::IsADirectory.into());
             }
             if !there.is_file() {
+                if !self.is_final {
+                    return Ok(());
+                }
                 // Open with O_CREAT so Linux applies its FIFO ownership checks
                 // in shared directories.
                 return std::fs::write(path, text);
@@ -509,10 +561,15 @@ impl Report {
     }
 
     fn write_json(&self, out: &mut String) -> fmt::Result {
-        write!(out, "{{\"schema\":2,\"engine\":")?;
+        write!(out, "{{\"schema\":3,\"engine\":")?;
         write_json_str(out, self.engine)?;
         write!(out, ",\"target\":")?;
         write_json_str(out, &self.target)?;
+        write!(
+            out,
+            ",\"final\":{},\"seeding\":{}",
+            self.is_final, self.seeding
+        )?;
         let t = &self.totals;
         write!(
             out,
@@ -976,6 +1033,64 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_judges_the_run_so_far_and_changes_nothing() {
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder.progress(&snap(1_000, 1, 60, 90));
+        let so_far = recorder.checkpoint(&snap(1_200, 2, 60, 90), totals());
+        assert!(!so_far.is_final);
+        assert!(!so_far.seeding);
+        assert_eq!(so_far.fuzz_runs(), 1_200);
+        assert_eq!(so_far.verdict, Verdict::Discovering);
+        assert_eq!(so_far.trajectory.len(), 3);
+        assert!(so_far
+            .to_json()
+            .contains(r#""final":false,"seeding":false"#));
+        // The checkpoint's end point is not kept: the final report has the
+        // curve it would have had without one.
+        let end = recorder.finish(&snap(10_000, 60, 60, 90), totals());
+        assert!(end.is_final);
+        assert_eq!(end.verdict, Verdict::Plateaued);
+        let runs: Vec<_> = end.trajectory.iter().map(|p| p.runs).collect();
+        assert_eq!(runs, [0, 1_000, 10_000]);
+    }
+
+    #[test]
+    fn a_checkpoint_before_the_start_is_seeding() {
+        let recorder = Recorder::new("test", "crate::prop".into());
+        let seeding = recorder.checkpoint(&snap(500, 3, 40, 70), totals());
+        assert!(seeding.seeding);
+        assert!(!seeding.is_final);
+        assert_eq!(seeding.fuzz_runs(), 0);
+        assert_eq!(seeding.verdict, Verdict::Inconclusive);
+        assert_eq!(seeding.start.runs, 500);
+    }
+
+    #[test]
+    fn a_report_replaces_the_last_one_whole() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder
+            .checkpoint(&snap(100, 1, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":false"#));
+        recorder
+            .finish(&snap(10_000, 60, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":true"#));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_report_goes_where_its_path_leads() {
         use std::{io::Write, os::fd::AsRawFd, os::unix::fs::symlink, path::Path};
@@ -1004,6 +1119,13 @@ mod tests {
         report.write_to(Path::new(&fd)).unwrap();
         stream.write_all(b"between\n").unwrap();
         report.write_to(Path::new(&fd)).unwrap();
+        assert_eq!(read("log"), format!("before\n{json}\nbetween\n{json}\n"));
+        // Checkpoints must leave the stream unchanged.
+        let mut so_far = report.clone();
+        so_far.is_final = false;
+        so_far.write_to(Path::new(&fd)).unwrap();
+        // Validate the destination even for checkpoints.
+        assert!(so_far.write_to(&dir).is_err());
         assert_eq!(read("log"), format!("before\n{json}\nbetween\n{json}\n"));
         // A link to itself leads nowhere, and stays too.
         symlink("loop.json", dir.join("loop.json")).unwrap();
@@ -1168,7 +1290,7 @@ mod tests {
         let json = r.to_json();
         assert!(
             json.starts_with(
-                r#"{"schema":2,"engine":"test","target":"a\"b\\c\u000a","verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
+                r#"{"schema":3,"engine":"test","target":"a\"b\\c\u000a","final":true,"seeding":false,"verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
             ),
             "{json}"
         );

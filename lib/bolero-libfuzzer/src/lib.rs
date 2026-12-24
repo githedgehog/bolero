@@ -2,9 +2,10 @@
 //!
 //! This crate should not be used directly. Instead, use `bolero`.
 //!
-//! When a run ends, the engine publishes a [`bolero_engine::report::Report`]:
-//! a warning on stderr if coverage had not stopped growing, and the full
-//! report as JSON in the file `BOLERO_REPORT` names, if set.
+//! The engine publishes a [`bolero_engine::report::Report`] when fuzzing ends
+//! and warns on stderr if coverage may still be growing. Set `BOLERO_REPORT`
+//! to receive JSON. Regular files also receive periodic checkpoints marked
+//! `final: false`. Pipes and streams receive only the final report.
 
 #[doc(hidden)]
 #[cfg(any(test, all(feature = "lib", fuzzing_libfuzzer)))]
@@ -14,7 +15,7 @@ pub mod report;
 #[cfg(any(test, all(feature = "lib", fuzzing_libfuzzer)))]
 pub mod fuzzer {
     use crate::report::{Event, Stats};
-    use bolero_engine::report::{Recorder, Totals};
+    use bolero_engine::report::{Recorder, Totals, REPORT_ENV};
     use bolero_engine::{
         driver, input, panic, Engine, Failure, Never, ScopedEngine, TargetLocation, Test,
     };
@@ -35,6 +36,7 @@ pub mod fuzzer {
 
         // added by bolero-fixes.patch
         fn BoleroLibFuzzerSetObserver(observer: Option<extern "C" fn(c_int, *const Stats)>);
+        fn BoleroLibFuzzerCheckpoint();
     }
 
     type TestFn<'a> = &'a mut dyn FnMut(&[u8]);
@@ -335,6 +337,11 @@ pub mod fuzzer {
         std::process::exit(1);
     }
 
+    /// Publishes a report before the process aborts on a failed input.
+    fn checkpoint() {
+        unsafe { BoleroLibFuzzerCheckpoint() }
+    }
+
     /// One fuzzer, and so one run, per process.
     static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
     /// Exact counts for the report; [`GeneratorReport`] only prints a sample.
@@ -352,22 +359,30 @@ pub mod fuzzer {
         let Some(recorder) = recorder.as_mut() else {
             return;
         };
+        let totals = || Totals {
+            budget: stats.budget(),
+            generated: GENERATED.load(atomic::Ordering::Relaxed),
+            valid: VALID.load(atomic::Ordering::Relaxed),
+            slowest_input_secs: Some(stats.slowest_unit_secs),
+            plateau: stats.plateau_rule(),
+            stopped_on_plateau: stats.stopped_on_plateau(),
+        };
+        // Avoid cloning the trajectory when no report destination is set.
+        let checkpoint = |recorder: &Recorder| {
+            if std::env::var_os(REPORT_ENV).is_some() {
+                recorder.checkpoint(&stats.snapshot(), totals()).publish();
+            }
+        };
         match event {
-            Event::Inited => recorder.start(&stats.snapshot()),
+            // Record the end of seeding even if the run fails before
+            // the next periodic checkpoint.
+            Event::Inited => {
+                recorder.start(&stats.snapshot());
+                checkpoint(recorder);
+            }
             Event::New | Event::Reduce => recorder.progress(&stats.snapshot()),
-            Event::Done => recorder
-                .finish(
-                    &stats.snapshot(),
-                    Totals {
-                        budget: stats.budget(),
-                        generated: GENERATED.load(atomic::Ordering::Relaxed),
-                        valid: VALID.load(atomic::Ordering::Relaxed),
-                        slowest_input_secs: Some(stats.slowest_unit_secs),
-                        plateau: stats.plateau_rule(),
-                        stopped_on_plateau: stats.stopped_on_plateau(),
-                    },
-                )
-                .publish(),
+            Event::Pulse => checkpoint(recorder),
+            Event::Done => recorder.finish(&stats.snapshot(), totals()).publish(),
         }
     }
 
@@ -414,6 +429,7 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
+                        checkpoint();
                         eprintln!("test failed; shrinking input...");
 
                         let shrunken = test.shrink(slice.to_vec(), None, options);
@@ -507,6 +523,7 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
+                        checkpoint();
                         // No shrinking in scoped mode: set the Failure phase and replay
                         // the same input so the application can capture diagnostic
                         // output, then invoke the failure callback before aborting.

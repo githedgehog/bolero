@@ -73,6 +73,7 @@ enum BoleroLibFuzzerEvent {
   kBoleroNew = 1,    // an input added coverage
   kBoleroReduce = 2, // an input replaced a larger one with the same coverage
   kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
+  kBoleroPulse = 4,  // periodic checkpoint or immediate failure checkpoint
 };
 static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 
@@ -81,9 +82,10 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
     return;
   BoleroLibFuzzerStats S;
   S.Runs = TotalNumberOfRuns;
-  S.ElapsedMicros =
-      duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
-          .count();
+  // Not negative, though the system's clock may be set back.
+  S.ElapsedMicros = std::max<int64_t>(
+      0, duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
+             .count());
   S.Cov = TPC.GetTotalPCCoverage();
   S.Features = Corpus.NumFeatures();
   S.CorpusUnits = Corpus.NumActiveUnits();
@@ -96,7 +98,31 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
   S.PlateauDoublings = Options.PlateauDoublings > 0 ? Options.PlateauDoublings : 0;
   S.PlateauMinRuns = Options.PlateauMinRuns;
   S.StoppedOnPlateau = BoleroStoppedOnPlateau;
+  // The observer is instrumented too. Restore the comparison tables so
+  // clock-driven checkpoints cannot influence mutations for a fixed seed.
+  auto TORC4 = TPC.TORC4;
+  auto TORC8 = TPC.TORC8;
   BoleroObserver(Event, &S);
+  TPC.TORC4 = TORC4;
+  TPC.TORC8 = TORC8;
+}
+
+// bolero: Check the clock between inputs on the fuzzing thread. Coverage
+// counters reset before the next input, so periodic reporting adds no
+// target coverage. A background thread could add edges during an input.
+void Fuzzer::BoleroPulse() {
+  if (!BoleroObserver)
+    return;
+  auto Now = steady_clock::now();
+  if (Now < BoleroNextPulse)
+    return;
+  BoleroNextPulse = Now + seconds(1);
+  NotifyBoleroObserver(kBoleroPulse);
+}
+
+void Fuzzer::BoleroCheckpoint() {
+  if (BoleroLooping)
+    NotifyBoleroObserver(kBoleroPulse);
 }
 
 // bolero: edge coverage has not grown for -plateau_doublings doublings of the
@@ -506,6 +532,7 @@ void Fuzzer::RereadOutputCorpus(size_t MaxSize) {
         if (Options.Verbosity >= 2)
           Printf("Reloaded %s\n", AdditionalCorpusPaths[i].c_str());
       }
+      BoleroPulse();
     }
   }
   if (Reloaded)
@@ -815,6 +842,8 @@ void Fuzzer::MutateAndTestOne() {
     if (TotalNumberOfRuns >= Options.MaxNumberOfRuns)
       break;
     MaybeExitGracefully();
+    // A batch of -mutate_depth inputs can span several checkpoints.
+    BoleroPulse();
     size_t NewSize = 0;
     if (II.HasFocusFunction && !II.DataFlowTraceForFocusFunction.empty() &&
         Size <= CurrentMaxMutationLen)
@@ -876,6 +905,8 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
     SetMaxInputLen(std::min(std::max(kMinDefaultLen, MaxSize), kMaxSaneLen));
   assert(MaxInputLen > 0);
 
+  // Before the first input, which may hang or crash.
+  BoleroPulse();
   // Test the callback with empty input and never try it again.
   uint8_t dummy = 0;
   ExecuteCallback(&dummy, 0);
@@ -900,6 +931,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
     for (auto &SF : CorporaFiles) {
       auto U = FileToVector(SF.File, MaxInputLen, /*ExitOnError=*/false);
       assert(U.size() <= MaxInputLen);
+      BoleroPulse();
       RunOne(U.data(), U.size(), /*MayDeleteFile*/ false, /*II*/ nullptr,
              /*ForceAddToCorpus*/ Options.KeepSeed,
              /*FoundUniqFeatures*/ nullptr);
@@ -931,6 +963,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
 }
 
 void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
+  BoleroLooping = true;
   auto FocusFunctionOrAuto = Options.FocusFunction;
   DFT.Init(Options.DataFlowTrace, &FocusFunctionOrAuto, CorporaFiles,
            MD.GetRand());
@@ -1018,6 +1051,14 @@ extern "C" {
 ATTRIBUTE_INTERFACE void
 BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
   fuzzer::BoleroObserver = Observer;
+}
+
+// bolero: The target calls this on failure before aborting. Bypass the
+// periodic rate limit so even short runs can save their progress. Never
+// call the observer from a signal handler.
+ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
+  if (fuzzer::F)
+    fuzzer::F->BoleroCheckpoint();
 }
 
 ATTRIBUTE_INTERFACE size_t
