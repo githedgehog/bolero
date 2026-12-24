@@ -359,7 +359,7 @@ impl TestEngine {
             buffer.clear();
             match data {
                 input::Test::File(file) => {
-                    file.read_into(&mut buffer);
+                    file.read_into(&mut buffer)?;
 
                     let mut input = input::Bytes::new(&buffer, file_options);
                     test.test(&mut input).map_err(|error| {
@@ -490,10 +490,10 @@ impl TestEngine {
             buffer.clear();
             match data {
                 input::Test::File(file) => {
-                    let mut driver = file_driver.take().unwrap();
-
                     let mut buf = core::mem::take(&mut buffer);
-                    file.read_into(&mut buf);
+                    file.read_into(&mut buf)?;
+
+                    let mut driver = file_driver.take().unwrap();
                     driver.reset(buf, file_options);
                     let (mut driver, result) = bolero_engine::any::run(driver, test);
                     buffer = driver.reset(vec![], file_options);
@@ -959,6 +959,16 @@ mod corpus_dirs_tests {
         let names: Vec<_> = ran.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["slow", "a", "b"]);
         assert_eq!(made.get(), 1, "the limit cuts off the files not yet read");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named() {
+        let path =
+            std::env::temp_dir().join(format!("bolero-no-such-input-{}", std::process::id()));
+        let error = input::FileTest { path: path.clone() }
+            .read_into(&mut vec![])
+            .unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
     }
 
     #[test]
