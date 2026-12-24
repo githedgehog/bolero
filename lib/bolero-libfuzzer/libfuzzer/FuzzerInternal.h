@@ -108,6 +108,7 @@ private:
   void CheckExitOnSrcPosOrItem();
   void NotifyBoleroObserver(int Event);
   void BoleroPulse();
+  void BoleroProgress(int Event);
   bool BoleroPlateaued() const;
 
   static void StaticDeathCallback();

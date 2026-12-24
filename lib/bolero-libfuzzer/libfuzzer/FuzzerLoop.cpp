@@ -120,6 +120,16 @@ void Fuzzer::BoleroPulse() {
   NotifyBoleroObserver(kBoleroPulse);
 }
 
+// bolero: Track the last edge gain for plateau detection, including
+// coverage from inputs reloaded from a shared corpus.
+void Fuzzer::BoleroProgress(int Event) {
+  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
+    BoleroLastEdges = TPC.GetTotalPCCoverage();
+    BoleroLastEdgeRun = TotalNumberOfRuns;
+  }
+  NotifyBoleroObserver(Event);
+}
+
 void Fuzzer::BoleroCheckpoint() {
   if (BoleroLooping)
     NotifyBoleroObserver(kBoleroPulse);
@@ -528,6 +538,8 @@ void Fuzzer::RereadOutputCorpus(size_t MaxSize) {
     if (!Corpus.HasUnit(U)) {
       if (RunOne(U.data(), U.size())) {
         CheckExitOnSrcPosOrItem();
+        // Reloaded inputs also contribute to coverage in this run.
+        BoleroProgress(kBoleroNew);
         Reloaded = true;
         if (Options.Verbosity >= 2)
           Printf("Reloaded %s\n", AdditionalCorpusPaths[i].c_str());
@@ -764,11 +776,7 @@ void Fuzzer::ReportNewCoverage(InputInfo *II, const Unit &U) {
   NumberOfNewUnitsAdded++;
   CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
   LastCorpusUpdateRun = TotalNumberOfRuns;
-  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
-    BoleroLastEdges = TPC.GetTotalPCCoverage();
-    BoleroLastEdgeRun = TotalNumberOfRuns;
-  }
-  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
+  BoleroProgress(II->Reduced ? kBoleroReduce : kBoleroNew);
 }
 
 // Tries detecting a memory leak on the particular input that we have just

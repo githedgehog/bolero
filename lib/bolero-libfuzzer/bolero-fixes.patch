@@ -537,17 +537,18 @@ diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
  
  private:
    void AlarmCallback();
-@@ -105,6 +106,9 @@ private:
+@@ -105,6 +106,10 @@ private:
                    size_t Features = 0);
    void PrintStatusForNewUnit(const Unit &U, const char *Text);
    void CheckExitOnSrcPosOrItem();
 +  void NotifyBoleroObserver(int Event);
 +  void BoleroPulse();
++  void BoleroProgress(int Event);
 +  bool BoleroPlateaued() const;
  
    static void StaticDeathCallback();
    void DumpCurrentUnit(const char *Prefix);
-@@ -121,6 +125,17 @@ private:
+@@ -121,6 +126,17 @@ private:
    size_t NumberOfNewUnitsAdded = 0;
  
    size_t LastCorpusUpdateRun = 0;
@@ -568,7 +569,7 @@ diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 --- libfuzzer/FuzzerLoop.cpp
 +++ b/libfuzzer/FuzzerLoop.cpp
-@@ -45,6 +45,104 @@ bool RunningUserCallback = false;
+@@ -45,6 +45,114 @@ bool RunningUserCallback = false;
  // Only one Fuzzer per process.
  static Fuzzer *F;
  
@@ -647,6 +648,16 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  NotifyBoleroObserver(kBoleroPulse);
 +}
 +
++// bolero: Track the last edge gain for plateau detection, including
++// coverage from inputs reloaded from a shared corpus.
++void Fuzzer::BoleroProgress(int Event) {
++  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
++    BoleroLastEdges = TPC.GetTotalPCCoverage();
++    BoleroLastEdgeRun = TotalNumberOfRuns;
++  }
++  NotifyBoleroObserver(Event);
++}
++
 +void Fuzzer::BoleroCheckpoint() {
 +  if (BoleroLooping)
 +    NotifyBoleroObserver(kBoleroPulse);
@@ -673,7 +684,13 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  // Leak detection is expensive, so we first check if there were more mallocs
  // than frees (using the sanitizer malloc hooks) and only then try to call lsan.
  struct MallocFreeTracer {
-@@ -434,6 +532,7 @@ void Fuzzer::RereadOutputCorpus(size_t M
+@@ -430,10 +538,13 @@ void Fuzzer::RereadOutputCorpus(size_t M
+     if (!Corpus.HasUnit(U)) {
+       if (RunOne(U.data(), U.size())) {
+         CheckExitOnSrcPosOrItem();
++        // Reloaded inputs also contribute to coverage in this run.
++        BoleroProgress(kBoleroNew);
+         Reloaded = true;
          if (Options.Verbosity >= 2)
            Printf("Reloaded %s\n", AdditionalCorpusPaths[i].c_str());
        }
@@ -681,19 +698,15 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
      }
    }
    if (Reloaded)
-@@ -665,6 +764,11 @@ void Fuzzer::ReportNewCoverage(InputInfo
+@@ -665,6 +776,7 @@ void Fuzzer::ReportNewCoverage(InputInfo
    NumberOfNewUnitsAdded++;
    CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
    LastCorpusUpdateRun = TotalNumberOfRuns;
-+  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
-+    BoleroLastEdges = TPC.GetTotalPCCoverage();
-+    BoleroLastEdgeRun = TotalNumberOfRuns;
-+  }
-+  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
++  BoleroProgress(II->Reduced ? kBoleroReduce : kBoleroNew);
  }
  
  // Tries detecting a memory leak on the particular input that we have just
-@@ -738,6 +842,8 @@ void Fuzzer::MutateAndTestOne() {
+@@ -738,6 +850,8 @@ void Fuzzer::MutateAndTestOne() {
      if (TotalNumberOfRuns >= Options.MaxNumberOfRuns)
        break;
      MaybeExitGracefully();
@@ -702,7 +715,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
      size_t NewSize = 0;
      if (II.HasFocusFunction && !II.DataFlowTraceForFocusFunction.empty() &&
          Size <= CurrentMaxMutationLen)
-@@ -799,6 +905,8 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -799,6 +913,8 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
      SetMaxInputLen(std::min(std::max(kMinDefaultLen, MaxSize), kMaxSaneLen));
    assert(MaxInputLen > 0);
  
@@ -711,7 +724,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    // Test the callback with empty input and never try it again.
    uint8_t dummy = 0;
    ExecuteCallback(&dummy, 0);
-@@ -823,6 +931,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -823,6 +939,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
      for (auto &SF : CorporaFiles) {
        auto U = FileToVector(SF.File, MaxInputLen, /*ExitOnError=*/false);
        assert(U.size() <= MaxInputLen);
@@ -719,7 +732,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
        RunOne(U.data(), U.size(), /*MayDeleteFile*/ false, /*II*/ nullptr,
               /*ForceAddToCorpus*/ Options.KeepSeed,
               /*FoundUniqFeatures*/ nullptr);
-@@ -833,6 +942,10 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -833,6 +950,10 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
    }
  
    PrintStats("INITED");
@@ -730,7 +743,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    if (!Options.FocusFunction.empty()) {
      Printf("INFO: %zd/%zd inputs touch the focus function\n",
             Corpus.NumInputsThatTouchFocusFunction(), Corpus.size());
-@@ -850,6 +963,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -850,6 +971,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
  }
  
  void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
@@ -738,7 +751,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    auto FocusFunctionOrAuto = Options.FocusFunction;
    DFT.Init(Options.DataFlowTrace, &FocusFunctionOrAuto, CorporaFiles,
             MD.GetRand());
-@@ -877,6 +991,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -877,6 +999,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
        break;
      if (TimedOut())
        break;
@@ -754,7 +767,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  
      // Update TmpMaxMutationLen
      if (Options.LenControl) {
-@@ -898,6 +1021,7 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -898,6 +1029,7 @@ void Fuzzer::Loop(std::vector<SizedFile>
    }
  
    PrintStats("DONE  ", "\n");
@@ -762,7 +775,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    MD.PrintRecommendedDictionary();
  }
  
-@@ -922,6 +1046,21 @@ void Fuzzer::MinimizeCrashLoop(const Uni
+@@ -922,6 +1054,21 @@ void Fuzzer::MinimizeCrashLoop(const Uni
  
  extern "C" {
  
