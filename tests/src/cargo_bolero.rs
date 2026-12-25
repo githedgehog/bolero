@@ -47,7 +47,7 @@ impl Test {
         // This runs it in $repo/bin, which is fine as cargo-bolero does have fuzz-tests
         cmd!(
             sh,
-            "cargo {toolchain...} run build-clusterfuzz --rustc-bootstrap"
+            "cargo {toolchain...} run --bin cargo-bolero build-clusterfuzz --rustc-bootstrap"
         )
         .run()?;
 

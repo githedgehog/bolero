@@ -1,0 +1,49 @@
+//! Run coverage-guided fuzz campaigns across a test suite.
+//!
+//! Each property gets a time budget and a directory under
+//! `<root>/<binary>/<test>/`. The engine keeps corpus inputs in `corpus/` and
+//! failure artifacts in `artifacts/` across campaigns. The wrapper saves logs,
+//! Bolero's `report.json` and its own `record.json` for the latest run.
+//!
+//! The [`runner`] identifies the test, [`engine`] configures libFuzzer and
+//! [`config`] reads `BOLERO_CAMPAIGN_*` settings.
+//!
+//! ## Commands
+//!
+//! - `start <root>` assigns a new campaign ID.
+//! - `wrap -- <command>...` runs one test under libFuzzer as a nextest
+//!   run-wrapper.
+
+mod budget;
+mod campaign;
+mod config;
+mod engine;
+mod layout;
+mod process;
+mod record;
+mod runner;
+mod wrap;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: bolero-campaign start <campaign root>
+       bolero-campaign wrap -- <command> [<arg>...]";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = match args.first().and_then(|a| a.to_str()) {
+        Some("wrap") => match args.get(1).and_then(|a| a.to_str()) {
+            Some("--") if args.len() > 2 => wrap::main(&args[2..]),
+            _ => Err(anyhow::anyhow!("{USAGE}")),
+        },
+        Some("start") => campaign::main(&args[1..]),
+        _ => Err(anyhow::anyhow!("{USAGE}")),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("bolero-campaign: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
