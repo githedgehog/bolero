@@ -256,6 +256,15 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
      MergeQ->Push(Job);
    }
  }
+@@ -349,7 +352,7 @@ void FuzzWithFork(Random &Rand, const Fu
+                         &NewFeatures, Env.Cov, &NewCov, CFPath,
+                         /*Verbose=*/false, /*IsSetCoverMerge=*/false);
+     Env.Features.insert(NewFeatures.begin(), NewFeatures.end());
+-    Env.Cov.insert(NewFeatures.begin(), NewFeatures.end());
++    Env.Cov.insert(NewCov.begin(), NewCov.end());
+     RemoveFile(CFPath);
+   }
+ 
 @@ -392,6 +395,16 @@ void FuzzWithFork(Random &Rand, const Fu
        break;
      }
