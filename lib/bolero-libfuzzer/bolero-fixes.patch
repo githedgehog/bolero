@@ -273,6 +273,59 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
  
      Env.RunOneMergeJob(Job.get());
  
+@@ -434,14 +447,18 @@ void FuzzWithFork(Random &Rand, const Fu
+     else
+       Env.NumCorpuses = 80;
+ 
+-    // Continue if our crash is one of the ignored ones.
+-    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode)
++    // bolero: Clear ignored failures so the last one cannot set the
++    // parent's exit status.
++    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode) {
+       Env.NumTimeouts++;
+-    else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode)
++      ExitCode = 0;
++    } else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode) {
+       Env.NumOOMs++;
+-    else if (ExitCode != 0) {
++      ExitCode = 0;
++    } else if (ExitCode != 0) {
+       Env.NumCrashes++;
+       if (Options.IgnoreCrashes) {
++        ExitCode = 0;
+         std::ifstream In(Job->LogPath);
+         std::string Line;
+         while (std::getline(In, Line, '\n'))
+@@ -481,11 +498,28 @@ void FuzzWithFork(Random &Rand, const Fu
+   for (auto &T : Threads)
+     T.join();
+ 
++  // bolero: Workers can finish after the budget expires. Preserve any
++  // earlier failure. Otherwise propagate the first unignored failure.
++  for (; !MergeQ.Qu.empty(); MergeQ.Qu.pop()) {
++    std::unique_ptr<FuzzJob> Job(MergeQ.Qu.front());
++    if (!Job || ExitCode != 0)
++      continue;
++    bool Ignored =
++        Job->ExitCode != Options.InterruptExitCode &&
++        (Options.IgnoreCrashes ||
++         (Options.IgnoreTimeouts && Job->ExitCode == Options.TimeoutExitCode) ||
++         (Options.IgnoreOOMs && Job->ExitCode == Options.OOMExitCode));
++    if (Job->Entered && (Job->ExitCode == 0 || Ignored))
++      continue;
++    Printf("INFO: log from the inner process:\n%s",
++           FileToString(Job->LogPath).c_str());
++    ExitCode = Job->ExitCode ? Job->ExitCode : 1;
++  }
++
+   // The workers have terminated. Don't try to remove the directory before they
+   // terminate to avoid a race condition preventing cleanup on Windows.
+   RmDirRecursive(Env.TempDir);
+ 
+-  // Use the exit code from the last child process.
+   Printf("INFO: exiting: %d time: %zds\n", ExitCode,
+          Env.secondsSinceProcessStartUp());
+   exit(ExitCode);
 diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
