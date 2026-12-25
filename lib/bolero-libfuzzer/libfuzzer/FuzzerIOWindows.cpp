@@ -230,6 +230,11 @@ void RemoveFile(const std::string &Path) {
   _unlink(Path.c_str());
 }
 
+void TruncateFile(const std::string &Path, size_t) {
+  // Discard the control file so the parent rejects the incomplete merge.
+  RemoveFile(Path);
+}
+
 void RenameFile(const std::string &OldPath, const std::string &NewPath) {
   rename(OldPath.c_str(), NewPath.c_str());
 }

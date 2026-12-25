@@ -214,6 +214,19 @@ void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
          M.Files.size() - M.FirstNotProcessedFile);
 
   std::ofstream OF(CFPath, std::ofstream::out | std::ofstream::app);
+  // bolero: Roll back a partial record on write failure. A lone STARTED
+  // marker would make the parent treat the input as a target crash.
+  size_t Recorded = FileSize(CFPath);
+  auto FlushOrExit = [&]() {
+    OF.flush();
+    if (OF)
+      return;
+    Printf("ERROR: bolero: could not write to the control file '%s'\n",
+           CFPath.c_str());
+    OF.close();
+    TruncateFile(CFPath, Recorded);
+    exit(1);
+  };
   std::set<size_t> AllFeatures;
   auto PrintStatsWrapper = [this, &AllFeatures](const char* Where) {
     this->PrintStats(Where, "\n", 0, AllFeatures.size());
@@ -229,7 +242,7 @@ void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
 
     // Write the pre-run marker.
     OF << "STARTED " << i << " " << U.size() << "\n";
-    OF.flush();  // Flush is important since Command::Execute may crash.
+    FlushOrExit();  // Flush is important since Command::Execute may crash.
     // Run.
     TPC.ResetMaps();
     ExecuteCallback(U.data(), U.size());
@@ -261,7 +274,8 @@ void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
         OF << " " << TPC.PCTableEntryIdx(TE);
     });
     OF << "\n";
-    OF.flush();
+    FlushOrExit();
+    Recorded = FileSize(CFPath);
   }
   PrintStatsWrapper("DONE  ");
 }
@@ -413,6 +427,7 @@ WriteNewControlFile(const std::string &CFPath,
   ControlFile << FilesToUseFromOldCorpus << "\n";
   for (auto &FN: FilesToUse)
     ControlFile << FN << "\n";
+  ControlFile.flush();
 
   if (!ControlFile) {
     Printf("MERGE-OUTER: failed to write to the control file: %s\n",
@@ -439,7 +454,7 @@ static bool ListsInputs(const Merger &M, const std::vector<SizedFile> &OldCorpus
 }
 
 // Outer process. Does not call the target code and thus should not fail.
-void CrashResistantMerge(const std::vector<std::string> &Args,
+bool CrashResistantMerge(const std::vector<std::string> &Args,
                          const std::vector<SizedFile> &OldCorpus,
                          const std::vector<SizedFile> &NewCorpus,
                          std::vector<std::string> *NewFiles,
@@ -449,7 +464,7 @@ void CrashResistantMerge(const std::vector<std::string> &Args,
                          std::set<uint32_t> *NewCov, const std::string &CFPath,
                          bool V, /*Verbose*/
                          bool IsSetCoverMerge) {
-  if (NewCorpus.empty() && OldCorpus.empty()) return;  // Nothing to merge.
+  if (NewCorpus.empty() && OldCorpus.empty()) return true;  // Nothing to merge.
   size_t NumAttempts = 0;
   bool AlreadyProcessed = false;
   std::vector<MergeFileInfo> KnownFiles;
@@ -515,13 +530,13 @@ void CrashResistantMerge(const std::vector<std::string> &Args,
     }
   }
 
-  // Execute the inner process until it passes.
-  // Every inner process should execute at least one input.
+  // Retry while the inner process makes progress.
   Command BaseCmd(Args);
   BaseCmd.removeFlag("merge");
   BaseCmd.removeFlag("set_cover_merge");
   BaseCmd.removeFlag("fork");
   BaseCmd.removeFlag("collect_data_flow");
+  size_t ControlFileSize = FileSize(CFPath);
   for (size_t Attempt = 1; Attempt <= NumAttempts; Attempt++) {
     Fuzzer::MaybeExitGracefully();
     VPrintf(V, "MERGE-OUTER: attempt %zd\n", Attempt);
@@ -535,10 +550,25 @@ void CrashResistantMerge(const std::vector<std::string> &Args,
       Cmd.combineOutAndErr();
     }
     auto ExitCode = ExecuteCommand(Cmd);
-    if (!ExitCode) {
+    // bolero: Check the control file even on exit status zero. The child
+    // may have stopped early, crashed with -error_exitcode=0 or run a
+    // different test.
+    size_t NewSize = FileSize(CFPath);
+    Merger Progress;
+    std::ifstream ProgressFile(CFPath);
+    bool Processed = Progress.Parse(ProgressFile, /*ParseCoverage=*/false) &&
+                     Progress.FirstNotProcessedFile >= Progress.Files.size();
+    bool Stumbled = NewSize != ControlFileSize && !Progress.LastFailure.empty();
+    if (!ExitCode && Processed && !Stumbled) {
       VPrintf(V, "MERGE-OUTER: successful in %zd attempt(s)\n", Attempt);
       break;
     }
+    if (NewSize == ControlFileSize) {
+      VPrintf(V, "MERGE-OUTER: attempt %zd processed nothing, giving up\n",
+              Attempt);
+      break;
+    }
+    ControlFileSize = NewSize;
   }
   // Read the control file and do the merge.
   Merger M;
@@ -553,6 +583,10 @@ void CrashResistantMerge(const std::vector<std::string> &Args,
           "MERGE-OUTER: consumed %zdMb (%zdMb rss) to parse the control file\n",
           M.ApproximateMemoryConsumption() >> 20, GetPeakRSSMb());
 
+  bool Complete = M.FirstNotProcessedFile >= M.Files.size();
+  if (!Complete)
+    Printf("ERROR: bolero: the merge processed only %zd of %zd files\n",
+           M.FirstNotProcessedFile, M.Files.size());
   // bolero: Keep reused records from the first corpus in its partition
   // so the merge doesn't select those files for copying again.
   std::set<std::string> FirstCorpus;
@@ -572,6 +606,7 @@ void CrashResistantMerge(const std::vector<std::string> &Args,
   VPrintf(V, "MERGE-OUTER: %zd new files with %zd new features added; "
           "%zd new coverage edges\n",
          NewFiles->size(), NewFeatures->size(), NewCov->size());
+  return Complete;
 }
 
 } // namespace fuzzer

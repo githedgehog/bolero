@@ -103,6 +103,10 @@ int CloseFile(int Fd);
 int DuplicateFile(int Fd);
 
 void RemoveFile(const std::string &Path);
+
+// bolero: Roll back a partial merge record to Size bytes. Platforms
+// that cannot truncate the control file discard it to force a failure.
+void TruncateFile(const std::string &Path, size_t Size);
 void RenameFile(const std::string &OldPath, const std::string &NewPath);
 
 intptr_t GetHandleFromFd(int fd);

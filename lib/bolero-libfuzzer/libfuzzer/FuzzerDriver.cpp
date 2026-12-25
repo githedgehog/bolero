@@ -540,13 +540,30 @@ void Merge(Fuzzer *F, FuzzingOptions &Options,
     RemoveFile(CFPath);
   std::vector<std::string> NewFiles;
   std::set<uint32_t> NewFeatures, NewCov;
-  CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
-                      {}, &NewCov, CFPath, true, Flags.set_cover_merge);
-  for (auto &Path : NewFiles)
-    F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
+  bool Complete =
+      CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {},
+                          &NewFeatures, {}, &NewCov, CFPath, true,
+                          Flags.set_cover_merge);
   // We are done, delete the control file if it was a temporary one.
   if (!CFPathOrNull)
     RemoveFile(CFPath);
+  // bolero: Callers may discard the original corpus on success. Check
+  // processing before copying and verify each write because libFuzzer
+  // can log success before writing any output. A later error leaves
+  // earlier successful writes in place.
+  if (!Complete)
+    exit(1);
+  for (auto &Path : NewFiles) {
+    Unit U = FileToVector(Path, Options.MaxLen);
+    std::string Written = F->WriteToOutputCorpus(U);
+    if (FileToVector(Written, 0, /*ExitOnError=*/false) != U) {
+      Printf("ERROR: bolero: could not write %s; the merged corpus is not "
+             "complete\n",
+             Written.c_str());
+      RemoveFile(Written);
+      exit(1);
+    }
+  }
 
   exit(0);
 }

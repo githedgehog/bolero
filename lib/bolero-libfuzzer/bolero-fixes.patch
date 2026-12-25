@@ -200,7 +200,7 @@ diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
      if (Success) {
        if (Flags.exact_artifact_path) {
          CurrentFilePath = Flags.exact_artifact_path;
-@@ -520,6 +534,10 @@ void Merge(Fuzzer *F, FuzzingOptions &Op
+@@ -520,15 +534,36 @@ void Merge(Fuzzer *F, FuzzingOptions &Op
    std::sort(NewCorpus.begin(), NewCorpus.end());
  
    std::string CFPath = CFPathOrNull ? CFPathOrNull : TempPath("Merge", ".txt");
@@ -210,17 +210,39 @@ diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
 +    RemoveFile(CFPath);
    std::vector<std::string> NewFiles;
    std::set<uint32_t> NewFeatures, NewCov;
-   CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
-@@ -527,7 +545,7 @@ void Merge(Fuzzer *F, FuzzingOptions &Op
-   for (auto &Path : NewFiles)
-     F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
+-  CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
+-                      {}, &NewCov, CFPath, true, Flags.set_cover_merge);
+-  for (auto &Path : NewFiles)
+-    F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
++  bool Complete =
++      CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {},
++                          &NewFeatures, {}, &NewCov, CFPath, true,
++                          Flags.set_cover_merge);
    // We are done, delete the control file if it was a temporary one.
 -  if (!Flags.merge_control_file)
 +  if (!CFPathOrNull)
      RemoveFile(CFPath);
++  // bolero: Callers may discard the original corpus on success. Check
++  // processing before copying and verify each write because libFuzzer
++  // can log success before writing any output. A later error leaves
++  // earlier successful writes in place.
++  if (!Complete)
++    exit(1);
++  for (auto &Path : NewFiles) {
++    Unit U = FileToVector(Path, Options.MaxLen);
++    std::string Written = F->WriteToOutputCorpus(U);
++    if (FileToVector(Written, 0, /*ExitOnError=*/false) != U) {
++      Printf("ERROR: bolero: could not write %s; the merged corpus is not "
++             "complete\n",
++             Written.c_str());
++      RemoveFile(Written);
++      exit(1);
++    }
++  }
  
    exit(0);
-@@ -642,6 +660,7 @@ ReadCorpora(const std::vector<std::strin
+ }
+@@ -642,6 +677,7 @@ ReadCorpora(const std::vector<std::strin
  int FuzzerDriver(int *argc, char ***argv, UserCallback Callback) {
    using namespace fuzzer;
    assert(argc && argv && "Argument pointers cannot be nullptr");
@@ -228,7 +250,7 @@ diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
    std::string Argv0((*argv)[0]);
    EF = new ExternalFunctions();
    if (EF->LLVMFuzzerInitialize)
-@@ -687,6 +706,9 @@ int FuzzerDriver(int *argc, char ***argv
+@@ -687,6 +723,9 @@ int FuzzerDriver(int *argc, char ***argv
    Options.IgnoreOOMs = Flags.ignore_ooms;
    Options.IgnoreCrashes = Flags.ignore_crashes;
    Options.MaxTotalTimeSec = Flags.max_total_time;
@@ -266,7 +288,62 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
  
    ~FuzzJob() {
      RemoveFile(CFPath);
-@@ -303,7 +304,9 @@ struct JobQueue {
+@@ -196,7 +197,8 @@ struct GlobalEnv {
+     return Job;
+   }
+ 
+-  void RunOneMergeJob(FuzzJob *Job) {
++  // bolero: returns whether the merge was complete.
++  bool RunOneMergeJob(FuzzJob *Job) {
+     auto Stats = ParseFinalStatsFromLog(Job->LogPath);
+     NumRuns += Stats.number_of_executed_units;
+ 
+@@ -226,19 +228,32 @@ struct GlobalEnv {
+            Stats.average_exec_per_sec, NumOOMs, NumTimeouts, NumCrashes,
+            secondsSinceProcessStartUp(), Job->JobId, Job->DftTimeInSeconds);
+ 
+-    if (MergeCandidates.empty()) return;
++    if (MergeCandidates.empty()) return true;
+ 
+     std::vector<std::string> FilesToAdd;
+     std::set<uint32_t> NewFeatures, NewCov;
+     bool IsSetCoverMerge =
+         !Job->Cmd.getFlagValue("set_cover_merge").compare("1");
+-    CrashResistantMerge(Args, {}, MergeCandidates, &FilesToAdd, Features,
+-                        &NewFeatures, Cov, &NewCov, Job->CFPath, false,
+-                        IsSetCoverMerge);
++    bool Complete = CrashResistantMerge(
++        Args, {}, MergeCandidates, &FilesToAdd, Features, &NewFeatures, Cov,
++        &NewCov, Job->CFPath, false, IsSetCoverMerge);
++    // bolero: Cleanup deletes the job directory. If selection failed,
++    // try to save every candidate before cleanup.
++    if (!Complete) {
++      FilesToAdd.clear();
++      for (auto &F : MergeCandidates)
++        FilesToAdd.push_back(F.File);
++    }
+     for (auto &Path : FilesToAdd) {
+       auto U = FileToVector(Path);
+       auto NewPath = DirPlusFile(MainCorpusDir, Hash(U));
+       WriteToFile(U, NewPath);
++      if (FileToVector(NewPath, 0, /*ExitOnError=*/false) != U) {
++        Printf("ERROR: bolero: could not write %s\n", NewPath.c_str());
++        RemoveFile(NewPath);
++        Complete = false;
++        continue;
++      }
+       if (Group) { // Insert the queue according to the size of the seed.
+         size_t UnitSize = U.size();
+         auto Idx =
+@@ -257,6 +272,7 @@ struct GlobalEnv {
+         if (TPC.PcIsFuncEntry(TE))
+           PrintPC("  NEW_FUNC: %p %F %L\n", "",
+                   TPC.GetNextInstructionPc(TE->PC));
++    return Complete;
+   }
+ 
+   void CollectDFT(const std::string &InputPath) {
+@@ -303,7 +319,9 @@ struct JobQueue {
  void WorkerThread(JobQueue *FuzzQ, JobQueue *MergeQ) {
    while (auto Job = FuzzQ->Pop()) {
      // Printf("WorkerThread: job %p\n", Job);
@@ -276,16 +353,26 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
      MergeQ->Push(Job);
    }
  }
-@@ -349,7 +352,7 @@ void FuzzWithFork(Random &Rand, const Fu
-                         &NewFeatures, Env.Cov, &NewCov, CFPath,
-                         /*Verbose=*/false, /*IsSetCoverMerge=*/false);
+@@ -345,11 +363,14 @@ void FuzzWithFork(Random &Rand, const Fu
+   } else {
+     auto CFPath = DirPlusFile(Env.TempDir, "merge.txt");
+     std::set<uint32_t> NewFeatures, NewCov;
+-    CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
+-                        &NewFeatures, Env.Cov, &NewCov, CFPath,
+-                        /*Verbose=*/false, /*IsSetCoverMerge=*/false);
++    if (!CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
++                             &NewFeatures, Env.Cov, &NewCov, CFPath,
++                             /*Verbose=*/false, /*IsSetCoverMerge=*/false)) {
++      RmDirRecursive(Env.TempDir);
++      exit(1);
++    }
      Env.Features.insert(NewFeatures.begin(), NewFeatures.end());
 -    Env.Cov.insert(NewFeatures.begin(), NewFeatures.end());
 +    Env.Cov.insert(NewCov.begin(), NewCov.end());
      RemoveFile(CFPath);
    }
  
-@@ -392,6 +395,16 @@ void FuzzWithFork(Random &Rand, const Fu
+@@ -392,8 +413,18 @@ void FuzzWithFork(Random &Rand, const Fu
        break;
      }
      Fuzzer::MaybeExitGracefully();
@@ -300,9 +387,26 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
 +      break;
 +    }
  
-     Env.RunOneMergeJob(Job.get());
+-    Env.RunOneMergeJob(Job.get());
++    bool Merged = Env.RunOneMergeJob(Job.get());
  
-@@ -434,14 +447,18 @@ void FuzzWithFork(Random &Rand, const Fu
+     // merge the corpus .
+     JobExecuted++;
+@@ -408,9 +439,10 @@ void FuzzWithFork(Random &Rand, const Fu
+       std::set<uint32_t> TmpFeatures, TmpCov;
+       Env.Files.clear();
+       Env.FilesSizes.clear();
+-      CrashResistantMerge(Env.Args, {}, CurrentSeedFiles, &Env.Files,
+-                          TmpFeatures, &TmpNewFeatures, TmpCov, &TmpNewCov,
+-                          CFPath, /*Verbose=*/false, /*IsSetCoverMerge=*/false);
++      Merged &= CrashResistantMerge(
++          Env.Args, {}, CurrentSeedFiles, &Env.Files, TmpFeatures,
++          &TmpNewFeatures, TmpCov, &TmpNewCov, CFPath, /*Verbose=*/false,
++          /*IsSetCoverMerge=*/false);
+       for (auto &path : Env.Files)
+         Env.FilesSizes.push_back(FileSize(path));
+       RemoveFile(CFPath);
+@@ -434,14 +466,18 @@ void FuzzWithFork(Random &Rand, const Fu
      else
        Env.NumCorpuses = 80;
  
@@ -325,7 +429,22 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
          std::ifstream In(Job->LogPath);
          std::string Line;
          while (std::getline(In, Line, '\n'))
-@@ -481,11 +498,28 @@ void FuzzWithFork(Random &Rand, const Fu
+@@ -457,6 +493,14 @@ void FuzzWithFork(Random &Rand, const Fu
+       }
+     }
+ 
++    // bolero: Stop on merge failure even when worker crashes are ignored.
++    if (!Merged) {
++      if (!ExitCode)
++        ExitCode = 1;
++      StopJobs();
++      break;
++    }
++
+     // Stop if we are over the time budget.
+     // This is not precise, since other threads are still running
+     // and we will wait while joining them.
+@@ -481,11 +525,28 @@ void FuzzWithFork(Random &Rand, const Fu
    for (auto &T : Threads)
      T.join();
  
@@ -355,6 +474,50 @@ diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
    Printf("INFO: exiting: %d time: %zds\n", ExitCode,
           Env.secondsSinceProcessStartUp());
    exit(ExitCode);
+diff -ruNp libfuzzer/FuzzerIO.h b/libfuzzer/FuzzerIO.h
+--- libfuzzer/FuzzerIO.h
++++ b/libfuzzer/FuzzerIO.h
+@@ -103,6 +103,10 @@ int CloseFile(int Fd);
+ int DuplicateFile(int Fd);
+ 
+ void RemoveFile(const std::string &Path);
++
++// bolero: Roll back a partial merge record to Size bytes. Platforms
++// that cannot truncate the control file discard it to force a failure.
++void TruncateFile(const std::string &Path, size_t Size);
+ void RenameFile(const std::string &OldPath, const std::string &NewPath);
+ 
+ intptr_t GetHandleFromFd(int fd);
+diff -ruNp libfuzzer/FuzzerIOPosix.cpp b/libfuzzer/FuzzerIOPosix.cpp
+--- libfuzzer/FuzzerIOPosix.cpp
++++ b/libfuzzer/FuzzerIOPosix.cpp
+@@ -123,6 +123,11 @@ void RemoveFile(const std::string &Path)
+   unlink(Path.c_str());
+ }
+ 
++void TruncateFile(const std::string &Path, size_t Size) {
++  if (truncate(Path.c_str(), Size))
++    RemoveFile(Path);
++}
++
+ void RenameFile(const std::string &OldPath, const std::string &NewPath) {
+   rename(OldPath.c_str(), NewPath.c_str());
+ }
+diff -ruNp libfuzzer/FuzzerIOWindows.cpp b/libfuzzer/FuzzerIOWindows.cpp
+--- libfuzzer/FuzzerIOWindows.cpp
++++ b/libfuzzer/FuzzerIOWindows.cpp
+@@ -230,6 +230,11 @@ void RemoveFile(const std::string &Path)
+   _unlink(Path.c_str());
+ }
+ 
++void TruncateFile(const std::string &Path, size_t) {
++  // Discard the control file so the parent rejects the incomplete merge.
++  RemoveFile(Path);
++}
++
+ void RenameFile(const std::string &OldPath, const std::string &NewPath) {
+   rename(OldPath.c_str(), NewPath.c_str());
+ }
 diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
@@ -526,7 +689,54 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
 --- libfuzzer/FuzzerMerge.cpp
 +++ b/libfuzzer/FuzzerMerge.cpp
-@@ -423,6 +423,21 @@ WriteNewControlFile(const std::string &C
+@@ -214,6 +214,19 @@ void Fuzzer::CrashResistantMergeInternal
+          M.Files.size() - M.FirstNotProcessedFile);
+ 
+   std::ofstream OF(CFPath, std::ofstream::out | std::ofstream::app);
++  // bolero: Roll back a partial record on write failure. A lone STARTED
++  // marker would make the parent treat the input as a target crash.
++  size_t Recorded = FileSize(CFPath);
++  auto FlushOrExit = [&]() {
++    OF.flush();
++    if (OF)
++      return;
++    Printf("ERROR: bolero: could not write to the control file '%s'\n",
++           CFPath.c_str());
++    OF.close();
++    TruncateFile(CFPath, Recorded);
++    exit(1);
++  };
+   std::set<size_t> AllFeatures;
+   auto PrintStatsWrapper = [this, &AllFeatures](const char* Where) {
+     this->PrintStats(Where, "\n", 0, AllFeatures.size());
+@@ -229,7 +242,7 @@ void Fuzzer::CrashResistantMergeInternal
+ 
+     // Write the pre-run marker.
+     OF << "STARTED " << i << " " << U.size() << "\n";
+-    OF.flush();  // Flush is important since Command::Execute may crash.
++    FlushOrExit();  // Flush is important since Command::Execute may crash.
+     // Run.
+     TPC.ResetMaps();
+     ExecuteCallback(U.data(), U.size());
+@@ -261,7 +274,8 @@ void Fuzzer::CrashResistantMergeInternal
+         OF << " " << TPC.PCTableEntryIdx(TE);
+     });
+     OF << "\n";
+-    OF.flush();
++    FlushOrExit();
++    Recorded = FileSize(CFPath);
+   }
+   PrintStatsWrapper("DONE  ");
+ }
+@@ -413,6 +427,7 @@ WriteNewControlFile(const std::string &C
+   ControlFile << FilesToUseFromOldCorpus << "\n";
+   for (auto &FN: FilesToUse)
+     ControlFile << FN << "\n";
++  ControlFile.flush();
+ 
+   if (!ControlFile) {
+     Printf("MERGE-OUTER: failed to write to the control file: %s\n",
+@@ -423,8 +438,23 @@ WriteNewControlFile(const std::string &C
    return FilesToUse.size();
  }
  
@@ -546,17 +756,23 @@ diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
 +}
 +
  // Outer process. Does not call the target code and thus should not fail.
- void CrashResistantMerge(const std::vector<std::string> &Args,
+-void CrashResistantMerge(const std::vector<std::string> &Args,
++bool CrashResistantMerge(const std::vector<std::string> &Args,
                           const std::vector<SizedFile> &OldCorpus,
-@@ -436,6 +451,7 @@ void CrashResistantMerge(const std::vect
+                          const std::vector<SizedFile> &NewCorpus,
+                          std::vector<std::string> *NewFiles,
+@@ -434,8 +464,9 @@ void CrashResistantMerge(const std::vect
+                          std::set<uint32_t> *NewCov, const std::string &CFPath,
+                          bool V, /*Verbose*/
                           bool IsSetCoverMerge) {
-   if (NewCorpus.empty() && OldCorpus.empty()) return;  // Nothing to merge.
+-  if (NewCorpus.empty() && OldCorpus.empty()) return;  // Nothing to merge.
++  if (NewCorpus.empty() && OldCorpus.empty()) return true;  // Nothing to merge.
    size_t NumAttempts = 0;
 +  bool AlreadyProcessed = false;
    std::vector<MergeFileInfo> KnownFiles;
    if (FileSize(CFPath)) {
      VPrintf(V, "MERGE-OUTER: non-empty control file provided: '%s'\n",
-@@ -450,22 +466,31 @@ void CrashResistantMerge(const std::vect
+@@ -450,22 +481,31 @@ void CrashResistantMerge(const std::vect
          VPrintf(V, "MERGE-OUTER: '%s' will be skipped as unlucky "
                 "(merge has stumbled on it the last time)\n",
                 M.LastFailure.c_str());
@@ -604,7 +820,7 @@ diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
        } else {
          // There is a merge in progress, continue.
          NumAttempts = M.Files.size() - M.FirstNotProcessedFile;
-@@ -475,13 +500,19 @@ void CrashResistantMerge(const std::vect
+@@ -475,22 +515,28 @@ void CrashResistantMerge(const std::vect
      }
    }
  
@@ -624,12 +840,54 @@ diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
 +    }
    }
  
-   // Execute the inner process until it passes.
-@@ -522,7 +553,18 @@ void CrashResistantMerge(const std::vect
+-  // Execute the inner process until it passes.
+-  // Every inner process should execute at least one input.
++  // Retry while the inner process makes progress.
+   Command BaseCmd(Args);
+   BaseCmd.removeFlag("merge");
+   BaseCmd.removeFlag("set_cover_merge");
+   BaseCmd.removeFlag("fork");
+   BaseCmd.removeFlag("collect_data_flow");
++  size_t ControlFileSize = FileSize(CFPath);
+   for (size_t Attempt = 1; Attempt <= NumAttempts; Attempt++) {
+     Fuzzer::MaybeExitGracefully();
+     VPrintf(V, "MERGE-OUTER: attempt %zd\n", Attempt);
+@@ -504,10 +550,25 @@ void CrashResistantMerge(const std::vect
+       Cmd.combineOutAndErr();
+     }
+     auto ExitCode = ExecuteCommand(Cmd);
+-    if (!ExitCode) {
++    // bolero: Check the control file even on exit status zero. The child
++    // may have stopped early, crashed with -error_exitcode=0 or run a
++    // different test.
++    size_t NewSize = FileSize(CFPath);
++    Merger Progress;
++    std::ifstream ProgressFile(CFPath);
++    bool Processed = Progress.Parse(ProgressFile, /*ParseCoverage=*/false) &&
++                     Progress.FirstNotProcessedFile >= Progress.Files.size();
++    bool Stumbled = NewSize != ControlFileSize && !Progress.LastFailure.empty();
++    if (!ExitCode && Processed && !Stumbled) {
+       VPrintf(V, "MERGE-OUTER: successful in %zd attempt(s)\n", Attempt);
+       break;
+     }
++    if (NewSize == ControlFileSize) {
++      VPrintf(V, "MERGE-OUTER: attempt %zd processed nothing, giving up\n",
++              Attempt);
++      break;
++    }
++    ControlFileSize = NewSize;
+   }
+   // Read the control file and do the merge.
+   Merger M;
+@@ -522,7 +583,22 @@ void CrashResistantMerge(const std::vect
            "MERGE-OUTER: consumed %zdMb (%zdMb rss) to parse the control file\n",
            M.ApproximateMemoryConsumption() >> 20, GetPeakRSSMb());
  
 -  M.Files.insert(M.Files.end(), KnownFiles.begin(), KnownFiles.end());
++  bool Complete = M.FirstNotProcessedFile >= M.Files.size();
++  if (!Complete)
++    Printf("ERROR: bolero: the merge processed only %zd of %zd files\n",
++           M.FirstNotProcessedFile, M.Files.size());
 +  // bolero: Keep reused records from the first corpus in its partition
 +  // so the merge doesn't select those files for copying again.
 +  std::set<std::string> FirstCorpus;
@@ -645,6 +903,28 @@ diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
    if (IsSetCoverMerge)
      M.SetCoverMerge(InitialFeatures, NewFeatures, InitialCov, NewCov, NewFiles);
    else
+@@ -530,6 +606,7 @@ void CrashResistantMerge(const std::vect
+   VPrintf(V, "MERGE-OUTER: %zd new files with %zd new features added; "
+           "%zd new coverage edges\n",
+          NewFiles->size(), NewFeatures->size(), NewCov->size());
++  return Complete;
+ }
+ 
+ } // namespace fuzzer
+diff -ruNp libfuzzer/FuzzerMerge.h b/libfuzzer/FuzzerMerge.h
+--- libfuzzer/FuzzerMerge.h
++++ b/libfuzzer/FuzzerMerge.h
+@@ -78,7 +78,9 @@ struct Merger {
+   std::set<uint32_t> AllFeatures() const;
+ };
+ 
+-void CrashResistantMerge(const std::vector<std::string> &Args,
++// bolero: Return true if the control file accounts for every input.
++// On failure, NewFiles may contain only a subset of the required files.
++bool CrashResistantMerge(const std::vector<std::string> &Args,
+                          const std::vector<SizedFile> &OldCorpus,
+                          const std::vector<SizedFile> &NewCorpus,
+                          std::vector<std::string> *NewFiles,
 diff -ruNp libfuzzer/FuzzerOptions.h b/libfuzzer/FuzzerOptions.h
 --- libfuzzer/FuzzerOptions.h
 +++ b/libfuzzer/FuzzerOptions.h
