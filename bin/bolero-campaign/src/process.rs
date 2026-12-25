@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicI32, Ordering},
@@ -20,8 +20,9 @@ extern "C" fn on_stop(signal: libc::c_int) {
     STOP_SIGNAL.store(signal, Ordering::Relaxed);
 }
 
-/// Records SIGINT, SIGTERM and SIGHUP so the wrapper can wait for the command
-/// and record its exit status before stopping.
+/// Records SIGINT, SIGTERM and SIGHUP for orderly shutdown. Commands in
+/// separate process groups need explicit signalling because signals to this
+/// group do not reach them.
 pub fn catch_stop_signals() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic.
@@ -151,9 +152,79 @@ fn tee(
     })
 }
 
+/// Runs `cmd` with both output streams redirected to `log`. On timeout or a
+/// stop signal, stop the entire process group and return `None`. This includes
+/// any test binary that libFuzzer relaunched during a merge.
+pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Option<ExitStatus>> {
+    let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    wait_or_stop(&mut child, Instant::now().checked_add(limit), MERGE_GRACE)
+}
+
+/// Time allowed for a merge to exit after SIGTERM. Leave the wrapper time to
+/// finish before the runner kills it.
+const MERGE_GRACE: Duration = Duration::from_secs(3);
+
 /// How long [`run_teed`] waits for descendants to close output pipes after the
 /// command exits.
 pub const LEAK: Duration = Duration::from_secs(2);
+
+/// Waits for the group leader to exit, a deadline or a stop signal. On timeout
+/// or interruption, send SIGTERM if `grace` is nonzero. Send SIGKILL to the
+/// group when the leader exits or the grace period ends.
+fn wait_or_stop(
+    child: &mut Child,
+    deadline: Option<Instant>,
+    grace: Duration,
+) -> Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) || stop_signal().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: kill(2) with a negative pid signals that process group; the
+    // child leads it (process_group(0)), and stays unreaped until the
+    // SIGKILL, so the group's id cannot be another's yet.
+    let group = -(child.id() as i32);
+    if !grace.is_zero() {
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let until = Instant::now() + grace;
+        while Instant::now() < until && !exited(child) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // Other group members may outlive the leader.
+    unsafe { libc::kill(group, libc::SIGKILL) };
+    child.wait()?;
+    Ok(None)
+}
+
+/// Whether `child` has exited, without reaping it.
+fn exited(child: &Child) -> bool {
+    // SAFETY: waitid(2) with WNOWAIT only reads the child's state into
+    // `info`, a zeroed siginfo_t it owns.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            // macOS answers for a child that is only stopped, too.
+            && [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED].contains(&info.si_code)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -196,6 +267,41 @@ mod tests {
         assert_eq!(status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "to-out\n");
         assert_eq!(std::fs::read_to_string(err).unwrap(), "to-err\n");
+    }
+
+    #[test]
+    fn a_command_over_its_limit_is_killed_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let pid_file = dir.path().join("pid");
+        let script = format!(
+            "sleep 60 & echo $! > {}; echo started; wait",
+            pid_file.display()
+        );
+        let started = Instant::now();
+        let status = run_logged(sh(&script), &log, Duration::from_millis(500)).unwrap();
+        assert_eq!(status, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\n");
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A terminated grandchild may briefly remain as a zombie.
+        thread::sleep(Duration::from_millis(200));
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(!alive || state.contains(") Z "), "{state}");
+    }
+
+    #[test]
+    fn a_command_within_its_limit_reports_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let status = run_logged(sh("echo hi; exit 5"), &log, Duration::from_secs(30)).unwrap();
+        assert_eq!(status.and_then(|s| s.code()), Some(5));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "hi\n");
     }
 
     #[test]

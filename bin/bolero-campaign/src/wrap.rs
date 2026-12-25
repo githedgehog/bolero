@@ -6,24 +6,28 @@
 //!    test name and budget to `record.json` before starting the command.
 //! 3. Capture output in `stdout.log` and `stderr.log`, direct Bolero's report
 //!    to `report.json` and record the exit status.
+//! 4. After a pass, merge a nonempty corpus if merging is enabled and no stop
+//!    signal is pending. Record the merge result.
 //!
 //! Normally the wrapper returns the command's exit code. On a caught SIGINT,
 //! SIGTERM or SIGHUP, it returns 128 plus the signal number. The command shares
 //! the wrapper's process group and may receive the signal directly. The wrapper
-//! forwards the signal if the command is still running after a short delay.
+//! forwards the signal if the command is still running after a short delay. A
+//! merge runs in a separate process group, so the wrapper explicitly stops that
+//! group on interruption.
 
 use crate::{
     budget::Budget,
     campaign,
     config::{Config, EngineKind},
-    engine::{Engine, LibFuzzer},
+    engine::{count_files, recover_corpus, Engine, LibFuzzer},
     layout::PropertyDir,
     process,
-    record::{self, BudgetRecord, Exit, Record},
+    record::{self, BudgetRecord, Exit, Merge, Record},
     runner,
 };
 use anyhow::{bail, Context, Result};
-use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt};
+use std::{ffi::OsString, fs, os::unix::process::ExitStatusExt, time::Duration};
 
 pub fn main(command: &[OsString]) -> Result<u8> {
     process::catch_stop_signals();
@@ -58,6 +62,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     let mut cmd = process::command(command)?;
     runner.prepare(&mut cmd);
     cmd.envs(engine.fuzz_env(&dir, &budget)?);
+    recover_corpus(&dir)?;
     for d in [dir.corpus(), dir.artifacts()] {
         fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
     }
@@ -90,9 +95,11 @@ pub fn main(command: &[OsString]) -> Result<u8> {
             reason: budget.reason.as_str().into(),
         }),
         exit: None,
+        merge: None,
     };
     record.write(&dir)?;
 
+    // Only the fuzzing run should write the report.
     cmd.env("BOLERO_REPORT", dir.report());
     let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log())?;
     record.exit = Some(match (status.code(), status.signal()) {
@@ -102,8 +109,39 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     });
     record.write(&dir)?;
 
+    // Even a replay-only pass may have a nonempty corpus to merge.
+    if status.success()
+        && process::stop_signal().is_none()
+        && config.merge_seconds > 0
+        && count_files(&dir.corpus())? > 0
+    {
+        let limit = Duration::from_secs(config.merge_seconds);
+        let merge = engine
+            .minimize(&dir, command, runner.as_ref(), limit)
+            .unwrap_or_else(|error| Merge::Kept {
+                reason: format!("{error:#}"),
+            });
+        if let Merge::Kept { reason } = &merge {
+            warn(&format!(
+                "could not minimize the corpus of {}; keeping it: {reason} (see {})",
+                property.test,
+                dir.merge_log().display()
+            ));
+        }
+        record.merge = Some(merge);
+        record.write(&dir)?;
+    }
     if let Some(signal) = process::stop_signal() {
         return Ok(128u8.wrapping_add(signal as u8));
     }
     Ok(process::exit_code(status))
+}
+
+/// A warning on stderr; an annotation when GitHub Actions runs us.
+fn warn(message: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true") {
+        eprintln!("::warning::{message}");
+    } else {
+        eprintln!("warning: bolero-campaign: {message}");
+    }
 }

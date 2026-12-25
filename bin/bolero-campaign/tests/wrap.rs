@@ -3,18 +3,39 @@
 
 use std::{fs, path::Path, process::Command};
 
-/// Fuzzing adds three inputs to the corpus (the last argument) and writes a
-/// report.  `FAKE_EXIT` sets its exit code.
+/// Fuzzing adds three inputs to the corpus and writes a report. `FAKE_EXIT`
+/// sets the exit code.
+///
+/// A merge keeps one input. Set `FAKE_MERGE` to `fail` for a nonzero exit,
+/// `crash` for a failure artifact or `again` for a successful retry.
 const PROPERTY: &str = r#"
 set -eu
 set -- $BOLERO_LIBFUZZER_ARGS
 for last; do :; done
-echo "args: $BOLERO_LIBFUZZER_ARGS"
-echo "threads: $RUST_TEST_THREADS"
-echo "fuzzing" >&2
-for f in a b c; do echo "$f" > "$last/$f"; done
-echo '{"final":true}' > "$BOLERO_REPORT"
-exit "${FAKE_EXIT:-0}"
+case " $BOLERO_LIBFUZZER_ARGS " in
+*" -merge=1 "*)
+    merged=$(echo "$BOLERO_LIBFUZZER_ARGS" | awk '{ print $(NF-1) }')
+    echo "MERGE-OUTER: 3 files, 0 in the initial corpus"
+    if [ "${FAKE_MERGE:-}" = fail ]; then exit 1; fi
+    cp "$last/a" "$merged/"
+    if [ "${FAKE_MERGE:-}" = crash ]; then
+        cp "$last/b" "$last/../merge.artifacts/crash-b"
+    fi
+    if [ "${FAKE_MERGE:-}" = again ]; then
+        echo "MERGE-OUTER: successful in 2 attempt(s)"
+        exit 0
+    fi
+    echo "MERGE-OUTER: successful in 1 attempt(s)"
+    ;;
+*)
+    echo "args: $BOLERO_LIBFUZZER_ARGS"
+    echo "threads: $RUST_TEST_THREADS"
+    echo "fuzzing" >&2
+    for f in a b c; do echo "$f" > "$last/$f"; done
+    echo '{"final":true}' > "$BOLERO_REPORT"
+    exit "${FAKE_EXIT:-0}"
+    ;;
+esac
 "#;
 
 fn wrap(root: &Path, extra: &[(&str, &str)]) -> std::process::Output {
@@ -41,7 +62,7 @@ fn read(path: impl AsRef<Path>) -> String {
 }
 
 #[test]
-fn a_passing_run_leaves_its_records_and_its_corpus() {
+fn a_passing_run_leaves_its_records_and_a_merged_corpus() {
     let root = tempfile::tempdir().unwrap();
     let out = wrap(root.path(), &[]);
     assert!(out.status.success(), "{out:?}");
@@ -69,21 +90,58 @@ fn a_passing_run_leaves_its_records_and_its_corpus() {
     );
     assert_eq!(r["exit"], serde_json::json!({"code": 0}));
     assert_eq!(read(dir.join("report.json")), "{\"final\":true}\n");
+    assert!(read(dir.join("merge.log")).contains("MERGE-OUTER: successful"));
+    assert_eq!(r["merge"]["outcome"], "merged");
+    assert_eq!(
+        (&r["merge"]["before"], &r["merge"]["after"]),
+        (&3.into(), &1.into())
+    );
     assert!(!dir.join("record.json.partial").exists());
     let corpus: Vec<_> = fs::read_dir(dir.join("corpus")).unwrap().collect();
-    assert_eq!(corpus.len(), 3);
+    assert_eq!(corpus.len(), 1);
+    assert!(!dir.join("corpus.merged").exists());
     assert!(dir.join("artifacts").is_dir());
 }
 
 #[test]
-fn a_failing_run_exits_as_it_did() {
+fn a_failing_run_exits_as_it_did_and_is_not_merged() {
     let root = tempfile::tempdir().unwrap();
     let out = wrap(root.path(), &[("FAKE_EXIT", "3")]);
     assert_eq!(out.status.code(), Some(3));
     let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert!(!dir.join("merge.log").exists());
     assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
     let r = record(&dir);
     assert_eq!(r["exit"], serde_json::json!({"code": 3}));
+    assert_eq!(r["merge"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_failed_merge_keeps_the_corpus() {
+    let root = tempfile::tempdir().unwrap();
+    let out = wrap(root.path(), &[("FAKE_MERGE", "fail")]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
+    assert_eq!(
+        record(&dir)["merge"],
+        serde_json::json!({"outcome": "kept", "reason": "the merge exited with 1"})
+    );
+    assert!(!dir.join("corpus.merged").exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not minimize the corpus of m::prop"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn no_merge_when_it_is_switched_off() {
+    let root = tempfile::tempdir().unwrap();
+    let out = wrap(root.path(), &[("BOLERO_CAMPAIGN_MERGE_SECONDS", "0")]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert!(!dir.join("merge.log").exists());
 }
 
 #[test]
@@ -92,10 +150,15 @@ fn the_last_runs_records_go_and_the_corpus_stays() {
     let dir = root.path().join("my-crate__fuzz/m__prop");
     fs::create_dir_all(dir.join("corpus")).unwrap();
     fs::write(dir.join("corpus/old"), "old").unwrap();
+    fs::write(dir.join("merge.log"), "stale").unwrap();
     fs::write(dir.join("report.json.7-0.partial"), "stale").unwrap();
-    let out = wrap(root.path(), &[("FAKE_EXIT", "1")]);
+    let out = wrap(
+        root.path(),
+        &[("FAKE_EXIT", "1"), ("BOLERO_CAMPAIGN_MERGE_SECONDS", "0")],
+    );
     assert_eq!(out.status.code(), Some(1));
     assert!(dir.join("corpus/old").exists());
+    assert!(!dir.join("merge.log").exists());
     assert!(!dir.join("report.json.7-0.partial").exists());
     assert_eq!(record(&dir)["exit"], serde_json::json!({"code": 1}));
 }
@@ -132,6 +195,19 @@ fn a_directory_belongs_to_one_test_in_a_campaign() {
     assert!(wrap(root.path(), &other).status.success());
 }
 
+/// Simulate an interruption between the two renames.
+#[test]
+fn a_corpus_set_aside_by_an_interrupted_merge_comes_back() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    fs::create_dir_all(dir.join("corpus.old")).unwrap();
+    fs::write(dir.join("corpus.old/kept"), "x").unwrap();
+    let out = wrap(root.path(), &[("FAKE_MERGE", "fail")]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("corpus/kept").exists());
+    assert!(!dir.join("corpus.old").exists());
+}
+
 fn start(root: &Path) {
     let status = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
         .arg("start")
@@ -139,6 +215,29 @@ fn start(root: &Path) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// libFuzzer can skip a crashing input and still report success.
+#[test]
+fn an_input_that_a_merge_crashes_on_is_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let out = wrap(root.path(), &[("FAKE_MERGE", "crash")]);
+    assert!(out.status.success(), "{out:?}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
+    assert!(dir.join("merge.artifacts/crash-b").exists());
+    let reason = record(&dir)["merge"]["reason"].to_string();
+    assert!(reason.contains("an input failed"), "{reason}");
+    // Preserve the original corpus even when a retry leaves no crash artifact.
+    assert!(wrap(root.path(), &[("FAKE_MERGE", "again")])
+        .status
+        .success());
+    assert_eq!(fs::read_dir(dir.join("corpus")).unwrap().count(), 3);
+    let reason = record(&dir)["merge"]["reason"].to_string();
+    assert!(reason.contains("start again"), "{reason}");
+    // The next merge starts afresh.
+    assert!(wrap(root.path(), &[]).status.success());
+    assert!(!dir.join("merge.artifacts").exists());
 }
 
 /// A supervisor might signal only the wrapper.

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub const ROOT: &str = "BOLERO_CAMPAIGN_ROOT";
 /// Required time budget per property, in seconds.
 pub const SECONDS: &str = "BOLERO_CAMPAIGN_SECONDS";
+/// Merge timeout in seconds. Set to 0 to skip merging.
+pub const MERGE_SECONDS: &str = "BOLERO_CAMPAIGN_MERGE_SECONDS";
 /// Fuzzing engine. Currently only `libfuzzer` is supported.
 pub const ENGINE: &str = "BOLERO_CAMPAIGN_ENGINE";
 /// libFuzzer flags shared by every property, separated by whitespace.
@@ -33,6 +35,8 @@ const NOT_FOR_CAMPAIGNS: [&str; 15] = [
     "workers",
 ];
 
+const DEFAULT_MERGE_SECONDS: u64 = 600;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineKind {
     LibFuzzer,
@@ -42,6 +46,7 @@ pub enum EngineKind {
 pub struct Config {
     pub root: PathBuf,
     pub seconds: u64,
+    pub merge_seconds: u64,
     pub engine: EngineKind,
     pub libfuzzer_flags: String,
 }
@@ -77,6 +82,10 @@ impl Config {
         };
         let root = absolute(ROOT, required(ROOT)?)?;
         let seconds = positive(SECONDS, required(SECONDS)?)?;
+        let merge_seconds = match get(MERGE_SECONDS) {
+            None => DEFAULT_MERGE_SECONDS,
+            Some(v) => number(MERGE_SECONDS, v)?,
+        };
         let engine = match get(ENGINE).as_deref() {
             None | Some("libfuzzer") => EngineKind::LibFuzzer,
             Some(other) => bail!("{ENGINE}={other:?}: the only engine so far is libfuzzer"),
@@ -89,12 +98,13 @@ impl Config {
             }
             let name = flag.trim_start_matches('-').split('=').next();
             if name.is_some_and(|name| NOT_FOR_CAMPAIGNS.contains(&name)) {
-                bail!("{LIBFUZZER_FLAGS}: {flag} is not for a campaign, which runs its tests in parallel, and says where everything goes");
+                bail!("{LIBFUZZER_FLAGS}: {flag} is not for a campaign, which runs its tests in parallel, merges each corpus itself, goes by exit codes, and says where everything goes");
             }
         }
         Ok(Self {
             root,
             seconds,
+            merge_seconds,
             engine,
             libfuzzer_flags,
         })
@@ -122,6 +132,7 @@ mod tests {
             Config {
                 root: "/c".into(),
                 seconds: 20,
+                merge_seconds: 600,
                 engine: EngineKind::LibFuzzer,
                 libfuzzer_flags: String::new(),
             }
@@ -133,10 +144,12 @@ mod tests {
         let c = config(&[
             (ROOT, "/c"),
             (SECONDS, "20"),
+            (MERGE_SECONDS, "0"),
             (ENGINE, "libfuzzer"),
             (LIBFUZZER_FLAGS, "-max_len=4096 -len_control=0"),
         ])
         .unwrap();
+        assert_eq!(c.merge_seconds, 0);
         assert_eq!(c.libfuzzer_flags, "-max_len=4096 -len_control=0");
     }
 

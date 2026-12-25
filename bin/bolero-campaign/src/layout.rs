@@ -121,6 +121,28 @@ impl PropertyDir {
         self.0.join("record.json.partial")
     }
 
+    /// The corpus merge's output.
+    pub fn merge_log(&self) -> PathBuf {
+        self.0.join("merge.log")
+    }
+
+    /// Where a merge writes the smaller corpus before it replaces the old one.
+    pub fn merged(&self) -> PathBuf {
+        self.0.join("corpus.merged")
+    }
+
+    /// Where the old corpus waits while the merged one takes its place.
+    pub fn corpus_old(&self) -> PathBuf {
+        self.0.join("corpus.old")
+    }
+
+    /// Keep merge artifacts separate from failures during fuzzing until the
+    /// next merge. Store them beside the corpus so a VM with access only to the
+    /// paths in the merge arguments can write them.
+    pub fn merge_artifacts(&self) -> PathBuf {
+        self.0.join("merge.artifacts")
+    }
+
     pub fn stderr_log(&self) -> PathBuf {
         self.0.join("stderr.log")
     }
@@ -132,7 +154,7 @@ impl PropertyDir {
     /// Remove the previous run's records but preserve its corpus and artifacts.
     pub fn last_run_records(&self) -> std::io::Result<Vec<PathBuf>> {
         let mut records = self.report_partials()?;
-        records.extend([self.report(), self.record_partial()]);
+        records.extend([self.report(), self.record_partial(), self.merge_log()]);
         Ok(records)
     }
 }
@@ -144,6 +166,26 @@ fn is_report_partial(name: &str) -> bool {
         .and_then(|name| name.strip_suffix(".partial"))
         .and_then(|name| name.split_once('-'))
         .is_some_and(|(process, n)| number(process) && number(n))
+}
+
+/// Returns sorted failure artifact names, excluding libFuzzer's `slow-unit-*`
+/// files. A missing directory yields an empty list.
+pub fn failing_inputs(artifacts: &Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let entries = match std::fs::read_dir(artifacts) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r.with_context(|| format!("reading {}", artifacts.display()))?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_file() && !name.starts_with("slow-unit-") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -171,6 +213,19 @@ mod tests {
             PropertyDir::key("my-crate::bin/x", "m::t"),
             "my-crate__bin_x/m__t"
         );
+    }
+
+    #[test]
+    fn slow_inputs_did_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["leak-3", "crash-1", "slow-unit-2"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(failing_inputs(dir.path()).unwrap(), ["crash-1", "leak-3"]);
+        assert!(failing_inputs(&dir.path().join("missing"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

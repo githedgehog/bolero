@@ -1,6 +1,6 @@
 //! The wrapper writes `record.json` before starting the property so its name
 //! and budget survive an interruption. It replaces the record atomically after
-//! the test.
+//! the test and again after any merge.
 
 use crate::layout::PropertyDir;
 use anyhow::{Context, Result};
@@ -26,6 +26,8 @@ pub struct Record {
     /// How the property's process ended; `None` while it runs, or if the
     /// wrapper was killed with it.
     pub exit: Option<Exit>,
+    /// The corpus merge after the run, if one was tried.
+    pub merge: Option<Merge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,6 +41,19 @@ pub struct BudgetRecord {
 pub enum Exit {
     Code(i32),
     Signal(i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Merge {
+    /// The corpus was replaced by the merged one.
+    Merged {
+        before: u64,
+        after: u64,
+        seconds: u64,
+    },
+    /// The old corpus stays; `reason` says why.
+    Kept { reason: String },
 }
 
 impl std::fmt::Display for Exit {
@@ -106,6 +121,9 @@ mod tests {
                 reason: "known".into(),
             }),
             exit: Some(Exit::Signal(9)),
+            merge: Some(Merge::Kept {
+                reason: "the merge ran out of time".into(),
+            }),
         };
         record.write(&dir).unwrap();
         let text = fs::read_to_string(dir.record()).unwrap();
@@ -114,7 +132,8 @@ mod tests {
             "{\"schema\":1,\"campaign\":\"c1\",\"binary\":\"my-crate::fuzz\",\"test\":\"m::prop\",\
              \"runner\":\"nextest\",\"engine\":\"libfuzzer\",\
              \"budget\":{\"seconds\":10,\"reason\":\"known\"},\
-             \"exit\":{\"signal\":9}}\n"
+             \"exit\":{\"signal\":9},\
+             \"merge\":{\"outcome\":\"kept\",\"reason\":\"the merge ran out of time\"}}\n"
         );
         assert_eq!(Record::read(&dir).unwrap(), Some(record));
         assert!(!dir.record_partial().exists());
