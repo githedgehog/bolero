@@ -46,7 +46,8 @@ pub fn main(command: &[OsString]) -> Result<u8> {
     let _lock = dir.lock()?;
     let campaign = campaign::current(&config.root)?;
     let last = Record::read(&dir)?.filter(|r| campaign.is_some() && r.campaign == campaign);
-    // A test may have been renamed since the previous campaign.
+    // Check for collisions even when the caller skipped `list`. A different
+    // name in an older campaign may reflect a rename.
     if let Some(other) = last
         .as_ref()
         .filter(|r| (&r.binary, &r.test) != (&property.binary, &property.test))

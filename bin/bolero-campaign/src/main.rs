@@ -11,17 +11,22 @@
 //! ## Commands
 //!
 //! - `start <root>` assigns a new campaign ID.
+//! - `list <root> -- ...` saves the test list for this campaign.
 //! - `wrap -- <command>...` runs one test under libFuzzer as a nextest
 //!   run-wrapper.
 //! - `stats <root> [--top N]` writes `stats.tsv` and `stats.jsonl` and prints a
 //!   summary without changing any property directory.
+//! - `prune <root> [--whole-suite]` removes obsolete test directories and
+//!   cleans up passing tests that kept no inputs or report.
 
 mod budget;
 mod campaign;
 mod config;
 mod engine;
 mod layout;
+mod list;
 mod process;
+mod prune;
 mod record;
 mod runner;
 mod stats;
@@ -31,7 +36,9 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign wrap -- <command> [<arg>...]
-       bolero-campaign stats <campaign root> [--top N]";
+       bolero-campaign stats <campaign root> [--top N]
+       bolero-campaign list <campaign root> -- <command> [<arg>...]
+       bolero-campaign prune <campaign root> [--whole-suite]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -42,6 +49,8 @@ fn main() -> ExitCode {
         },
         Some("start") => campaign::main(&args[1..]),
         Some("stats") => stats::main(&args[1..]),
+        Some("list") => list::main(&args[1..]),
+        Some("prune") => prune::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {

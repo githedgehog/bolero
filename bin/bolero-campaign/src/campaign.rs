@@ -5,7 +5,7 @@
 //! ID to distinguish current records from older ones.
 //!
 //! `start` writes the ID to `<root>/.started`. `wrap` copies it into each
-//! property's record.
+//! property's record. `list` also writes it to the test list header.
 //!
 //! Run only one campaign per root. Starting another changes the ID that
 //! subsequent wrappers read.
@@ -55,6 +55,16 @@ pub fn current(root: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Like [`current`], but returns an error if the root has no campaign ID.
+pub fn required(root: &Path) -> Result<String> {
+    current(root)?.with_context(|| {
+        format!(
+            "{} holds no campaign ID; begin one with `bolero-campaign start`",
+            started_file(root).display()
+        )
+    })
+}
+
 pub fn main(args: &[OsString]) -> Result<u8> {
     let [root] = args else {
         bail!("usage: bolero-campaign start <campaign root>");
@@ -76,7 +86,7 @@ mod tests {
         assert_eq!(current(&r).unwrap().as_ref(), Some(&first));
         let second = start(&r).unwrap();
         assert_ne!(first, second);
-        assert_eq!(current(&r).unwrap(), Some(second));
+        assert_eq!(required(&r).unwrap(), second);
     }
 
     #[test]
@@ -84,5 +94,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(started_file(root.path()), "").unwrap();
         assert_eq!(current(root.path()).unwrap(), None);
+        assert!(required(root.path())
+            .unwrap_err()
+            .to_string()
+            .contains("bolero-campaign start"));
     }
 }

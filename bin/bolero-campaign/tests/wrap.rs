@@ -178,7 +178,7 @@ fn without_a_runner_it_refuses() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("NEXTEST_BINARY_ID"));
 }
 
-/// Reject a second test that would reuse the first test's directory.
+/// Even without `list`, reject tests that would share a corpus in one campaign.
 #[test]
 fn a_directory_belongs_to_one_test_in_a_campaign() {
     let root = tempfile::tempdir().unwrap();

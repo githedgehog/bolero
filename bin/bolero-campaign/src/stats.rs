@@ -8,7 +8,7 @@
 //!
 //! Mark results from previous campaigns as `earlier` and exclude them from the
 //! summary totals. Property directories remain unchanged, so `stats` can run
-//! during a campaign.
+//! during a campaign. Leave cleanup to `prune`.
 
 use crate::{
     campaign,
