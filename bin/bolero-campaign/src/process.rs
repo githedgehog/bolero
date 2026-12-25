@@ -5,10 +5,16 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::FromRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -193,9 +199,113 @@ pub fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<ExitStatu
 /// Allow the merge less time to stop than the wrapper's own [`GRACE`] period.
 const MERGE_GRACE: Duration = Duration::from_secs(3);
 
-/// How long [`run_teed`] waits for descendants to close output pipes after the
-/// command exits.
+/// Maximum wait for descendants to close output pipes after the command exits.
 pub const LEAK: Duration = Duration::from_secs(2);
+
+/// Creates a pipe with close-on-exec descriptors.
+fn pipe() -> std::io::Result<(File, File)> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe2(2) and pipe(2) fill `ends` with two new descriptors, which
+    // the Files below then own.
+    #[cfg(target_os = "linux")]
+    let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
+    if made != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (read, write) = unsafe { (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1])) };
+    // Without pipe2, a concurrent fork and exec can inherit the descriptors
+    // before fcntl runs. LEAK bounds the wait for EOF.
+    #[cfg(not(target_os = "linux"))]
+    for end in ends {
+        // SAFETY: fcntl(2) on a descriptor that the Files above hold open.
+        if unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
+
+/// Like [`run_limited`], but capture the tail of stdout and stderr in one pipe
+/// to preserve write order.
+pub fn run_captured(mut cmd: Command, limit: Duration) -> Result<(Option<ExitStatus>, Vec<u8>)> {
+    let (mut read, write) = pipe().context("making a pipe")?;
+    cmd.stdout(write.try_clone()?).stderr(write);
+    let mut child = cmd
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    // Drop the command's copies of the write end so the reader can see EOF.
+    drop(cmd);
+    let output = Arc::new(Mutex::new(Some(Captured::default())));
+    let reader = thread::spawn({
+        let output = output.clone();
+        move || {
+            let mut buffer = [0; 1 << 16];
+            loop {
+                let n = match read.read(&mut buffer) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                };
+                match &mut *output.lock().expect("no panic") {
+                    Some(output) => output.add(&buffer[..n]),
+                    // Nobody waits for more.
+                    None => return,
+                }
+            }
+        }
+    });
+    let status = wait_or_stop(&mut child, Instant::now().checked_add(limit), GRACE)?;
+    // Descendants may keep the pipe open after the command exits.
+    let until = Instant::now() + LEAK;
+    while !reader.is_finished() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let left_behind = !reader.is_finished();
+    let captured = output.lock().expect("no panic").take();
+    let mut output = captured.unwrap_or_default().into_bytes();
+    if left_behind {
+        output.extend_from_slice(
+            b"\n[bolero-campaign: processes the command left behind still hold its output]\n",
+        );
+    }
+    Ok((status, output))
+}
+
+/// Bound memory use even when a command prints indefinitely.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    dropped: usize,
+}
+
+impl Captured {
+    /// Trim the buffer to this size when it grows past twice this size.
+    const KEPT: usize = 16 << 20;
+
+    fn add(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        if self.bytes.len() > 2 * Self::KEPT {
+            let old = self.bytes.len() - Self::KEPT;
+            self.bytes.drain(..old);
+            self.dropped += old;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        if self.dropped == 0 {
+            return self.bytes;
+        }
+        let note = format!(
+            "[bolero-campaign: {} bytes before this are left out]\n",
+            self.dropped
+        );
+        [note.into_bytes(), self.bytes].concat()
+    }
+}
 
 /// Waits for the group leader to exit, a deadline or a stop signal. On timeout
 /// or interruption, send SIGTERM if `grace` is nonzero. Send SIGKILL to the
@@ -258,6 +368,33 @@ mod tests {
         cmd
     }
 
+    #[test]
+    fn captured_output_keeps_both_streams_in_order() {
+        let (status, output) = run_captured(
+            sh("echo one; echo two >&2; echo three; exit 4"),
+            Duration::MAX,
+        )
+        .unwrap();
+        assert_eq!(exit_code(status.unwrap()), 4);
+        assert_eq!(output, b"one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn captured_output_does_not_wait_for_what_a_command_left_behind() {
+        let start = Instant::now();
+        let (status, output) =
+            run_captured(sh("echo started; sleep 5 & exit 0"), Duration::MAX).unwrap();
+        assert!(status.unwrap().success());
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.starts_with("started\n"), "{output}");
+        assert!(output.contains("still hold its output"), "{output}");
+    }
+
     /// A descendant may keep writing after its parent exits.
     #[test]
     fn a_process_left_behind_cannot_hold_a_run_up() {
@@ -265,8 +402,16 @@ mod tests {
         let (out, err) = (dir.path().join("out"), dir.path().join("err"));
         let babble = "echo started; (for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 1; done) & exit 3";
         let start = Instant::now();
-        let status = run_teed(sh(babble), &out, &err, false).unwrap();
-        assert_eq!(exit_code(status), 3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let status = run_teed(sh(babble), &out, &err, false).unwrap();
+                assert_eq!(exit_code(status), 3);
+            });
+            scope.spawn(|| {
+                let (status, _) = run_captured(sh(babble), Duration::MAX).unwrap();
+                assert_eq!(exit_code(status.unwrap()), 3);
+            });
+        });
         assert!(start.elapsed() < LEAK * 3, "{:?}", start.elapsed());
         assert!(std::fs::read_to_string(out)
             .unwrap()
@@ -345,5 +490,17 @@ mod tests {
         // Failure to open a log prevents the command from starting.
         assert!(run(&dir.path().join("none/log")).is_err());
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_process_left_behind_cannot_fill_the_memory() {
+        let start = Instant::now();
+        let (status, output) =
+            run_captured(sh("echo started; yes & exit 0"), Duration::MAX).unwrap();
+        assert!(status.unwrap().success());
+        assert!(start.elapsed() < LEAK * 3, "{:?}", start.elapsed());
+        assert!(output.len() < 3 * Captured::KEPT, "{}", output.len());
+        assert!(output.starts_with(b"[bolero-campaign: "));
+        assert!(output.ends_with(b"still hold its output]\n"));
     }
 }

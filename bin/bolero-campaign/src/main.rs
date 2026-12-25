@@ -25,6 +25,8 @@
 //!   later campaigns.
 //! - `replay -- <command>...` wraps an ordinary test with its saved corpus
 //!   under `BOLERO_CAMPAIGN_REPLAY_ROOT`.
+//! - `replay <root> [--jobs N] -- <test binary>...` runs each non-ignored test
+//!   directly with its saved corpus, if available.
 
 mod budget;
 mod calibrate;
@@ -52,7 +54,8 @@ const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...
        bolero-campaign prune <campaign root> [--whole-suite]
        bolero-campaign calibrate <campaign root> <calibration file> [--whole-suite]
-       bolero-campaign replay -- <command> [<arg>...]";
+       bolero-campaign replay -- <command> [<arg>...]
+       bolero-campaign replay <campaign root> [--jobs N] -- [<name>=]<test binary>...";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

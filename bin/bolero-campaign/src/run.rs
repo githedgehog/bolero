@@ -28,6 +28,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use std::{
     ffi::OsString,
+    io::Write,
     path::PathBuf,
     process::{Command, Stdio},
     sync::Mutex,
@@ -62,7 +63,7 @@ impl Outcome {
     }
 }
 
-/// `run`'s arguments.
+/// Arguments shared by the standalone `run` and `replay` commands.
 pub struct Args {
     pub root: PathBuf,
     pub jobs: usize,
@@ -174,7 +175,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     let total = tests.len();
     let results = each_test(tests, jobs, |test| {
         let (outcome, took) = run_one(&exe, &root_text, calibrated.as_deref(), test, limit)?;
-        report(outcome, took, test);
+        report(outcome, took, test, "");
         Ok(outcome)
     })?;
     let passed = summarize(&results, total);
@@ -295,16 +296,22 @@ fn run_one(
     Ok((Outcome::of(status), start.elapsed()))
 }
 
-/// Prints a line for a test.
-fn report(outcome: Outcome, took: Duration, test: &Test) {
+/// Prints one test result followed by `note`.
+pub fn report(outcome: Outcome, took: Duration, test: &Test, note: &str) {
+    report_to(&mut std::io::stdout().lock(), outcome, took, test, note);
+}
+
+/// Writes a test result to `out`.
+pub fn report_to(out: &mut impl Write, outcome: Outcome, took: Duration, test: &Test, note: &str) {
     let status = match outcome {
         Outcome::Pass => "PASS".to_string(),
         Outcome::Fail(code) => format!("FAIL {code}"),
         Outcome::Timeout => "TIMEOUT".to_string(),
         Outcome::Stopped => "STOPPED".to_string(),
     };
-    println!(
-        "{status:>8} [{:>7.1}s] {} {}",
+    let _ = writeln!(
+        out,
+        "{status:>8} [{:>7.1}s] {} {}{note}",
         took.as_secs_f64(),
         test.binary.name,
         test.name

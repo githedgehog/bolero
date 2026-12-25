@@ -5,6 +5,11 @@
 //! corpus is available, run the command unchanged. The wrapper uses exec so the
 //! runner sees the test's own exit status.
 //!
+//! `replay <root> [--jobs N] -- [<name>=]<test binary>...` runs each
+//! non-ignored test in its own process in the current directory. The root must
+//! exist and can be read-only. Print a line for each test and the tail of any
+//! failing test's output. Exit with status 1 on test failure.
+//!
 //! Set `BOLERO_CORPUS_DIRS` to the saved corpus when available. A nonempty
 //! value supplied by the caller takes precedence. Bolero samples these inputs
 //! by default. Set `BOLERO_CORPUS_REPLAY=all` for full replay.
@@ -12,23 +17,34 @@
 //! Leave campaign `artifacts/` out of ordinary runs. After fixing a bug, copy
 //! its reproducer to the target's `crashes/` directory for regression testing.
 
-use crate::{layout::PropertyDir, process, runner};
+use crate::{
+    layout::PropertyDir,
+    list::{self, Harness, Test},
+    process,
+    run::{self, Args, Outcome},
+    runner,
+};
 use anyhow::{Context, Result};
 use std::{
     ffi::OsString,
+    io::Write,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// Names the campaign root whose corpora ordinary runs replay.
 pub const REPLAY_ROOT: &str = "BOLERO_CAMPAIGN_REPLAY_ROOT";
 
-const USAGE: &str = "usage: bolero-campaign replay -- <command> [<arg>...]";
+const USAGE: &str = "usage: bolero-campaign replay -- <command> [<arg>...]
+       bolero-campaign replay <campaign root> [--jobs N] -- [<name>=]<test binary>...";
 
 pub fn main(args: &[OsString]) -> Result<u8> {
     match args.first().and_then(|a| a.to_str()) {
         Some("--") if args.len() > 1 => wrapper(&args[1..]),
-        _ => anyhow::bail!("{USAGE}"),
+        Some("--") | None => anyhow::bail!("{USAGE}"),
+        Some(_) => runner(args),
     }
 }
 
@@ -74,6 +90,69 @@ fn wrapper(command: &[OsString]) -> Result<u8> {
     }
     let error = cmd.exec();
     Err(error).with_context(|| format!("running {:?}", command[0]))
+}
+
+fn runner(args: &[OsString]) -> Result<u8> {
+    let Args {
+        root,
+        jobs,
+        binaries,
+    } = Args::parse(args, USAGE)?;
+    if !root.is_dir() {
+        anyhow::bail!("{} is not a campaign root", root.display());
+    }
+    let root = std::path::absolute(&root).context("finding the campaign root")?;
+    let tests = list::without_ignored(list::binary_tests(&binaries)?);
+    if tests.is_empty() {
+        anyhow::bail!("there are no tests to run in these binaries");
+    }
+    process::catch_stop_signals();
+    let total = tests.len();
+    let results = run::each_test(tests, jobs, |test| {
+        let corpus = kept_corpus(&root, &test.binary.name, &test.name);
+        let start = Instant::now();
+        let (status, output) =
+            process::run_captured(command(test, corpus.as_deref())?, Duration::MAX)?;
+        let outcome = Outcome::of(status);
+        let note = match &corpus {
+            Some(corpus) => format!("  ({} kept inputs)", inputs(corpus)),
+            None => String::new(),
+        };
+        // Keep each result and its output together when tests run in parallel.
+        let mut out = std::io::stdout().lock();
+        run::report_to(&mut out, outcome, start.elapsed(), test, &note);
+        if matches!(outcome, Outcome::Fail(_) | Outcome::Timeout) {
+            let _ = out.write_all(&output);
+            if !output.ends_with(b"\n") {
+                let _ = out.write_all(b"\n");
+            }
+        }
+        Ok(outcome)
+    })?;
+    let replayed = results
+        .iter()
+        .filter(|(t, _)| kept_corpus(&root, &t.binary.name, &t.name).is_some())
+        .count();
+    let passed = run::summarize(&results, total);
+    println!(
+        "{replayed} of them replayed a corpus kept under {}",
+        root.display()
+    );
+    Ok(run::exit_status(passed, total))
+}
+
+/// A test's command, alone in its process, with `corpus` as extra inputs.
+fn command(test: &Test, corpus: Option<&Path>) -> Result<Command> {
+    let mut cmd = Command::new(&test.binary.path);
+    if test.harness == Harness::Libtest {
+        // Disable libtest buffering so an abort cannot discard captured output.
+        cmd.args(["--exact", &test.name, "--nocapture"]);
+    }
+    if let Some(corpus) = corpus {
+        cmd.env(CORPUS_DIRS, as_list(corpus)?);
+    }
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
 }
 
 /// Counts inputs available for replay. Bolero reads only non-hidden files
