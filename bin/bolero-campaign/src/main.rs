@@ -13,6 +13,8 @@
 //! - `start <root>` assigns a new campaign ID.
 //! - `wrap -- <command>...` runs one test under libFuzzer as a nextest
 //!   run-wrapper.
+//! - `stats <root> [--top N]` writes `stats.tsv` and `stats.jsonl` and prints a
+//!   summary without changing any property directory.
 
 mod budget;
 mod campaign;
@@ -22,12 +24,14 @@ mod layout;
 mod process;
 mod record;
 mod runner;
+mod stats;
 mod wrap;
 
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: bolero-campaign start <campaign root>
-       bolero-campaign wrap -- <command> [<arg>...]";
+       bolero-campaign wrap -- <command> [<arg>...]
+       bolero-campaign stats <campaign root> [--top N]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -37,6 +41,7 @@ fn main() -> ExitCode {
             _ => Err(anyhow::anyhow!("{USAGE}")),
         },
         Some("start") => campaign::main(&args[1..]),
+        Some("stats") => stats::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {

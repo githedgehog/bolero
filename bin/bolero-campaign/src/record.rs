@@ -64,6 +64,13 @@ pub enum Merge {
     Kept { reason: String },
 }
 
+impl Exit {
+    /// Whether the property exited with status zero.
+    pub fn passed(self) -> bool {
+        self == Self::Code(0)
+    }
+}
+
 impl std::fmt::Display for Exit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

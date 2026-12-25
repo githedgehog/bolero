@@ -1,6 +1,7 @@
 //! Store each property's files under `<root>/<slug(binary)>/<slug(test)>/`.
 //! Keep this layout stable across builds so cached corpora remain usable.
 
+use crate::engine::count_files;
 use std::path::{Path, PathBuf};
 
 /// Converts a binary or test name to a directory name. Replace each byte
@@ -38,6 +39,56 @@ pub fn slug(name: &str) -> String {
     format!("{}-{hash:016x}", &slug[..LONGEST - 17])
 }
 
+/// Lists readable property directories by key. Warn on unreadable directories
+/// and silently skip invalid names such as `lost+found`.
+pub fn readable_property_dirs(root: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let warn = |error: anyhow::Error| {
+        eprintln!("warning: bolero-campaign: skipping a directory: {error:#}");
+        Ok(())
+    };
+    let mut dirs = find_property_dirs(root, warn)?;
+    dirs.retain(|(_, dir)| match std::fs::read_dir(dir) {
+        Ok(_) => true,
+        Err(e) => {
+            warn(anyhow::Error::from(e).context(format!("reading {}", dir.display()))).is_err()
+        }
+    });
+    Ok(dirs)
+}
+
+fn find_property_dirs(
+    root: &Path,
+    unreadable: impl Fn(anyhow::Error) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    use anyhow::Context;
+    let subdirs = |dir: &Path| -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() && slug(&name) == name {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    let mut dirs = Vec::new();
+    for binary in subdirs(root)? {
+        let tests = match subdirs(&root.join(&binary)) {
+            Ok(tests) => tests,
+            Err(error) => {
+                unreadable(error)?;
+                continue;
+            }
+        };
+        for test in tests {
+            dirs.push((format!("{binary}/{test}"), root.join(&binary).join(&test)));
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
 /// One property's directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyDir(PathBuf);
@@ -45,6 +96,11 @@ pub struct PropertyDir(PathBuf);
 impl PropertyDir {
     pub fn new(root: &Path, binary: &str, test: &str) -> Self {
         Self(root.join(slug(binary)).join(slug(test)))
+    }
+
+    /// The directory at `path`, as found under a campaign root.
+    pub fn at(path: PathBuf) -> Self {
+        Self(path)
     }
 
     /// The property's key: `<slug(binary)>/<slug(test)>`.
@@ -134,6 +190,14 @@ impl PropertyDir {
     /// Where the old corpus waits while the merged one takes its place.
     pub fn corpus_old(&self) -> PathBuf {
         self.0.join("corpus.old")
+    }
+
+    /// Prefers a nonempty `corpus` and falls back to `corpus.old` after an
+    /// interrupted swap.
+    pub fn kept_corpus(&self) -> Option<PathBuf> {
+        [self.corpus(), self.corpus_old()]
+            .into_iter()
+            .find(|dir| count_files(dir).is_ok_and(|n| n > 0))
     }
 
     /// Keep merge artifacts separate from failures during fuzzing until the
@@ -275,5 +339,21 @@ mod tests {
         for other in ["notes", "-0", "1-", "1", "1-0.x"] {
             assert!(!is_report_partial(&format!("report.json.{other}.partial")));
         }
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("a");
+        // Ignore invalid directory names regardless of permissions.
+        std::fs::create_dir_all(root.path().join("lost+found/t")).unwrap();
+        std::fs::create_dir_all(root.path().join("b/t")).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let dirs = readable_property_dirs(root.path()).unwrap();
+        assert_eq!(dirs, [("b/t".into(), root.path().join("b/t"))]);
+        std::fs::remove_dir(&locked).unwrap();
+        assert_eq!(readable_property_dirs(root.path()).unwrap(), dirs);
     }
 }
