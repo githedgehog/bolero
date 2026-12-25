@@ -1,4 +1,8 @@
-//! `list <root> -- <command>...` saves the output of nextest's test discovery.
+//! `list <root> [--runner nextest|libtest] -- <command or binaries>...`
+//!
+//! By default, run the supplied nextest list command. With `--runner libtest`,
+//! query the binaries directly, including those built with `harness = false`
+//! (see [`binary_tests`]).
 //!
 //! Write the campaign ID followed by one `<slug(binary)>/<slug(test)>` key per
 //! line to `<root>/.tests`. Save the list after `start` and before running
@@ -23,7 +27,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-const USAGE: &str = "usage: bolero-campaign list <campaign root> -- <command> [<arg>...]";
+const USAGE: &str = "usage: bolero-campaign list <campaign root> [--runner nextest] -- <command>...
+       bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...";
 
 /// The test list's file under a campaign root.
 pub fn tests_file(root: &std::path::Path) -> PathBuf {
@@ -148,6 +153,150 @@ pub fn nextest_oneline(stdout: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A test binary and the name used for its campaign directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binary {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Binary {
+    /// Accepts `<name>=<path>` or a path. Strip Cargo's 16-digit hex suffix so
+    /// rebuilds reuse the same corpus. Supply an explicit name to disambiguate
+    /// binaries.
+    pub fn parse(arg: &OsStr) -> Result<Self> {
+        let text = arg.to_string_lossy();
+        if let Some((name, path)) = text.split_once('=') {
+            // nextest names a program's own tests `<crate>::bin/<program>`.
+            let is_id = name.contains("::") && !name.starts_with(['/', '.']);
+            if !name.is_empty() && (!name.contains('/') || is_id) {
+                return Ok(Self {
+                    name: name.to_string(),
+                    path: path.into(),
+                });
+            }
+        }
+        let path = PathBuf::from(arg);
+        let file = path
+            .file_name()
+            .with_context(|| format!("{} names no file", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let name = match file.rsplit_once('-') {
+            Some((stem, hash))
+                if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                stem.to_string()
+            }
+            _ => file,
+        };
+        Ok(Self { name, path })
+    }
+}
+
+/// How a test binary runs one property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harness {
+    /// libtest's: `<binary> --exact <test>`.
+    Libtest,
+    /// None (`harness = false`): the binary's `main` is the property, and
+    /// runs as `<binary>` alone.
+    None,
+}
+
+/// A test discovered in a binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Test {
+    pub binary: Binary,
+    pub name: String,
+    pub harness: Harness,
+    /// Skip ignored tests during execution but list them to preserve their
+    /// corpora.
+    pub ignored: bool,
+}
+
+/// Parses `<test>: test` lines from libtest, ignoring benchmarks.
+///
+/// With `CARGO_BOLERO_SELECT=all`, a harness-free binary prints a JSON target
+/// for each Bolero call it reaches. Use the first target because fuzzing never
+/// returns from that call.
+///
+/// A target called from a helper of `main` may incorrectly identify itself as a
+/// libtest test. The JSON line itself identifies a harness-free binary because
+/// libtest never executes tests while listing them.
+pub fn listing(stdout: &str) -> Result<Vec<(String, Harness)>> {
+    #[derive(serde::Deserialize)]
+    struct Target {
+        test_name: String,
+    }
+    let mut tests = Vec::new();
+    for line in stdout.lines() {
+        if let Some(test) = line.strip_suffix(": test") {
+            tests.push((test.to_string(), Harness::Libtest));
+        } else if line.starts_with(r#"{"__bolero_target""#) {
+            let target: Target = serde_json::from_str(line)
+                .with_context(|| format!("reading bolero's target from {line}"))?;
+            if !tests.iter().any(|(_, harness)| *harness == Harness::None) {
+                tests.push((target.test_name, Harness::None));
+            }
+        }
+    }
+    Ok(tests)
+}
+
+/// Discovers tests in binary order with `CARGO_BOLERO_SELECT=all` and `--list
+/// --format terse`. Query libtest again with `--ignored` to mark ignored tests.
+///
+/// Listing a harness-free binary runs its `main`. Only Bolero targets that
+/// honour the selection variable can be expected to skip fuzzing.
+pub fn binary_tests(binaries: &[Binary]) -> Result<Vec<Test>> {
+    let mut tests = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for binary in binaries {
+        if let Some(other) = names.insert(layout::slug(&binary.name), binary.path.clone()) {
+            bail!(
+                "{} and {} would share the name {}; name one (<name>=<path>)",
+                other.display(),
+                binary.path.display(),
+                binary.name
+            );
+        }
+        let list = |ignored: &[&str]| {
+            let mut cmd = Command::new(&binary.path);
+            cmd.args(["--list", "--format", "terse"])
+                .args(ignored)
+                .env("CARGO_BOLERO_SELECT", "all");
+            let listed = list_output(cmd, binary.path.as_os_str())
+                .with_context(|| format!("listing the tests of {}", binary.path.display()))?;
+            listing(&listed)
+        };
+        let listed = list(&[])?;
+        let ignored = if listed.iter().any(|(_, h)| *h == Harness::Libtest) {
+            list(&["--ignored"])?
+        } else {
+            Vec::new()
+        };
+        for (name, harness) in listed {
+            tests.push(Test {
+                binary: binary.clone(),
+                ignored: ignored.iter().any(|(ignored, _)| *ignored == name),
+                name,
+                harness,
+            });
+        }
+    }
+    Ok(tests)
+}
+
+/// Reports the number of ignored tests and returns the remaining tests.
+pub fn without_ignored(tests: Vec<Test>) -> Vec<Test> {
+    let (ignored, run): (Vec<_>, Vec<_>) = tests.into_iter().partition(|t| t.ignored);
+    if !ignored.is_empty() {
+        println!("not running {} ignored tests", ignored.len());
+    }
+    run
+}
+
 /// A list command's stdout; its stderr passes through.
 fn list_output(mut cmd: Command, name: &OsStr) -> Result<String> {
     let output = cmd
@@ -215,19 +364,42 @@ pub fn keys(tests: &[(String, String)]) -> Result<Vec<String>> {
 }
 
 pub fn main(args: &[OsString]) -> Result<u8> {
-    let (root, command) = match args {
-        [root, dashes, command @ ..] if dashes == "--" && !command.is_empty() => {
-            (Path::new(root), command)
+    let split = args.iter().position(|a| a == "--").context(USAGE)?;
+    let (options, rest) = (&args[..split], &args[split + 1..]);
+    let mut root = None;
+    let mut libtest = false;
+    let mut it = options.iter().map(|a| a.to_str().context(USAGE));
+    while let Some(arg) = it.next() {
+        match arg? {
+            "--runner" => match it.next().transpose()? {
+                Some("nextest") => libtest = false,
+                Some("libtest") => libtest = true,
+                other => bail!("--runner {other:?}: nextest or libtest"),
+            },
+            a if a.starts_with("--") || root.is_some() => bail!("{USAGE}"),
+            a => root = Some(PathBuf::from(a)),
         }
-        _ => bail!("{USAGE}"),
-    };
+    }
+    let root = root.context(USAGE)?;
     // Capture the campaign ID before running a potentially slow command.
-    let id = campaign::required(root)?;
-    let mut cmd = process::command(command)?;
-    // Forced colour output can put escape sequences in test names.
-    cmd.env("CARGO_TERM_COLOR", "never");
-    let tests = nextest_oneline(&list_output(cmd, &command[0])?);
-    write(root, &id, &tests)?;
+    let id = campaign::required(&root)?;
+    let tests = if libtest {
+        let binaries = rest
+            .iter()
+            .map(|a| Binary::parse(a))
+            .collect::<Result<Vec<_>>>()?;
+        binary_tests(&binaries)?
+            .into_iter()
+            .map(|test| (test.binary.name, test.name))
+            .collect()
+    } else {
+        let name = rest.first().context(USAGE)?;
+        let mut cmd = process::command(rest)?;
+        // Forced colour output can put escape sequences in test names.
+        cmd.env("CARGO_TERM_COLOR", "never");
+        nextest_oneline(&list_output(cmd, name)?)
+    };
+    write(&root, &id, &tests)?;
     Ok(0)
 }
 
@@ -251,6 +423,59 @@ mod tests {
                 ("other::bin/x".into(), "drivers::x::y".into()),
                 ("other::bin/x".into(), "a name with spaces".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn libtests_terse_format() {
+        let listed = listing("m::a: test\nm::b: bench\nm::c: test\n").unwrap();
+        assert_eq!(
+            listed,
+            [
+                ("m::a".into(), Harness::Libtest),
+                ("m::c".into(), Harness::Libtest)
+            ]
+        );
+    }
+
+    /// The line bolero printed for examples/basic's `fuzz_bytes`, shortened.
+    #[test]
+    fn a_binary_without_a_harness_is_its_bolero_target() {
+        let listed = listing(
+            "\n{\"__bolero_target\":\"v0.5.0\",\"exe\":\"/t/fuzz_bytes-e700ec5ec0fb8403\",\
+             \"work_dir\":\"/b/tests/fuzz_bytes\",\"package_name\":\"basic\",\
+             \"is_harnessed\":false,\"test_name\":\"fuzz_bytes\"}\n",
+        )
+        .unwrap();
+        assert_eq!(listed, [("fuzz_bytes".into(), Harness::None)]);
+        assert!(listing("{\"__bolero_target\":\"v0.5.0\"}\n").is_err());
+    }
+
+    #[test]
+    fn a_binary_is_named_without_cargos_hash() {
+        let name = |arg: &str| Binary::parse(arg.as_ref()).unwrap().name;
+        assert_eq!(
+            name("target/debug/deps/my_crate-0123456789abcdef"),
+            "my_crate"
+        );
+        assert_eq!(name("out/wrap-df90f3c63c022f6b"), "wrap");
+        assert_eq!(name("bin/my-tests"), "my-tests");
+        assert_eq!(name("bin/x-0123456789abcdeg"), "x-0123456789abcdeg");
+        let named = Binary::parse("lpm=/t/x-0123456789abcdef".as_ref()).unwrap();
+        assert_eq!(
+            named,
+            Binary {
+                name: "lpm".into(),
+                path: "/t/x-0123456789abcdef".into()
+            }
+        );
+        // A path with `=` in a directory is still a path.
+        assert_eq!(name("/a=b/c"), "c");
+        assert_eq!(name("./a::b=b/c"), "c");
+        // nextest's name for a program's own tests.
+        assert_eq!(
+            name("my-crate::bin/x=/t/x-0123456789abcdef"),
+            "my-crate::bin/x"
         );
     }
 

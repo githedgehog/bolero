@@ -20,6 +20,9 @@ pub const MERGE_SECONDS: &str = "BOLERO_CAMPAIGN_MERGE_SECONDS";
 pub const ENGINE: &str = "BOLERO_CAMPAIGN_ENGINE";
 /// libFuzzer flags shared by every property, separated by whitespace.
 pub const LIBFUZZER_FLAGS: &str = "BOLERO_CAMPAIGN_LIBFUZZER_FLAGS";
+/// Set to `0` to log output without echoing it. `run` does this to keep
+/// parallel tests from interleaving their output.
+pub const ECHO: &str = "BOLERO_CAMPAIGN_ECHO";
 
 /// Reject flags that change how many processes or corpora libFuzzer uses,
 /// override wrapper settings, select another mode or mask failures.
@@ -57,9 +60,16 @@ pub struct Config {
     pub merge_seconds: u64,
     pub engine: EngineKind,
     pub libfuzzer_flags: String,
+    pub echo: bool,
 }
 
 impl Config {
+    /// The longest budget a property can get.
+    pub fn longest(&self) -> u64 {
+        let factor = self.calibrated.as_ref().map_or(1, |(_, factor)| *factor);
+        self.seconds.saturating_mul(factor)
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -123,6 +133,7 @@ impl Config {
             merge_seconds,
             engine,
             libfuzzer_flags,
+            echo: get(ECHO).as_deref() != Some("0"),
         })
     }
 }
@@ -152,6 +163,7 @@ mod tests {
                 merge_seconds: 600,
                 engine: EngineKind::LibFuzzer,
                 libfuzzer_flags: String::new(),
+                echo: true,
             }
         );
     }
@@ -166,9 +178,12 @@ mod tests {
             (MERGE_SECONDS, "0"),
             (ENGINE, "libfuzzer"),
             (LIBFUZZER_FLAGS, "-max_len=4096 -len_control=0"),
+            (ECHO, "0"),
         ])
         .unwrap();
         assert_eq!(c.calibrated, Some(("/c/stats.jsonl".into(), 4)));
+        assert_eq!(c.longest(), 80);
+        assert!(!c.echo);
         assert_eq!(c.merge_seconds, 0);
         assert_eq!(c.libfuzzer_flags, "-max_len=4096 -len_control=0");
     }

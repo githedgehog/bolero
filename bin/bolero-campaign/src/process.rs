@@ -61,9 +61,14 @@ pub fn exit_code(status: ExitStatus) -> u8 {
     }
 }
 
-/// Runs `cmd` and copies both output streams to the corresponding logs and to
-/// the wrapper's stdout and stderr.
-pub fn run_teed(mut cmd: Command, stdout_log: &Path, stderr_log: &Path) -> Result<ExitStatus> {
+/// Runs `cmd` and logs stdout and stderr separately. Also echo each stream when
+/// `echo` is set.
+pub fn run_teed(
+    mut cmd: Command,
+    stdout_log: &Path,
+    stderr_log: &Path,
+    echo: bool,
+) -> Result<ExitStatus> {
     let log =
         |path: &Path| File::create(path).with_context(|| format!("creating {}", path.display()));
     // Open both logs before spawning the child so a failure cannot leave it
@@ -74,8 +79,8 @@ pub fn run_teed(mut cmd: Command, stdout_log: &Path, stderr_log: &Path) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    let out = tee(child.stdout.take(), stdout_log, std::io::stdout());
-    let err = tee(child.stderr.take(), stderr_log, std::io::stderr());
+    let out = tee(child.stdout.take(), stdout_log, echo.then(std::io::stdout));
+    let err = tee(child.stderr.take(), stderr_log, echo.then(std::io::stderr));
     let status = wait_passing_signals(&mut child)?;
     // Drain buffered output after the child exits. Descendants can keep the
     // pipes open indefinitely, so limit the wait to LEAK.
@@ -127,7 +132,7 @@ fn wait_passing_signals(child: &mut Child) -> Result<ExitStatus> {
 fn tee(
     from: Option<impl Read + Send + 'static>,
     mut file: File,
-    mut to: impl Write + Send + 'static,
+    mut to: Option<impl Write + Send + 'static>,
 ) -> thread::JoinHandle<std::io::Result<()>> {
     thread::spawn(move || {
         let Some(mut from) = from else { return Ok(()) };
@@ -147,7 +152,9 @@ fn tee(
                 }
             }
             // The runner may have stopped reading; the log still matters.
-            let _ = to.write_all(&buf[..n]).and_then(|()| to.flush());
+            if let Some(to) = &mut to {
+                let _ = to.write_all(&buf[..n]).and_then(|()| to.flush());
+            }
         }
     })
 }
@@ -167,8 +174,23 @@ pub fn run_logged(mut cmd: Command, log: &Path, limit: Duration) -> Result<Optio
     wait_or_stop(&mut child, Instant::now().checked_add(limit), MERGE_GRACE)
 }
 
-/// Time allowed for a merge to exit after SIGTERM. Leave the wrapper time to
-/// finish before the runner kills it.
+/// How long [`run_limited`] gives a command between SIGTERM and SIGKILL.
+pub const GRACE: Duration = Duration::from_secs(10);
+
+/// Runs `cmd` in its own process group with the configured stdio. Return `None`
+/// on timeout or a stop signal.
+///
+/// Give the wrapper up to [`GRACE`] to stop a merge in a separate process group
+/// before sending SIGKILL.
+pub fn run_limited(mut cmd: Command, limit: Duration) -> Result<Option<ExitStatus>> {
+    let mut child = cmd
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    wait_or_stop(&mut child, Instant::now().checked_add(limit), GRACE)
+}
+
+/// Allow the merge less time to stop than the wrapper's own [`GRACE`] period.
 const MERGE_GRACE: Duration = Duration::from_secs(3);
 
 /// How long [`run_teed`] waits for descendants to close output pipes after the
@@ -243,7 +265,7 @@ mod tests {
         let (out, err) = (dir.path().join("out"), dir.path().join("err"));
         let babble = "echo started; (for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 1; done) & exit 3";
         let start = Instant::now();
-        let status = run_teed(sh(babble), &out, &err).unwrap();
+        let status = run_teed(sh(babble), &out, &err, false).unwrap();
         assert_eq!(exit_code(status), 3);
         assert!(start.elapsed() < LEAK * 3, "{:?}", start.elapsed());
         assert!(std::fs::read_to_string(out)
@@ -263,7 +285,8 @@ mod tests {
     fn output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-        let status = run_teed(sh("echo to-out; echo to-err >&2; exit 4"), &out, &err).unwrap();
+        let status =
+            run_teed(sh("echo to-out; echo to-err >&2; exit 4"), &out, &err, true).unwrap();
         assert_eq!(status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "to-out\n");
         assert_eq!(std::fs::read_to_string(err).unwrap(), "to-err\n");
@@ -313,7 +336,7 @@ mod tests {
             "head -c 300000 /dev/zero && echo > {} && exit 4",
             ran.display()
         );
-        let run = |log: &Path| run_teed(sh(&script), log, &err);
+        let run = |log: &Path| run_teed(sh(&script), log, &err, false);
         #[cfg(target_os = "linux")]
         {
             assert_eq!(run(Path::new("/dev/full")).unwrap().code(), Some(4));

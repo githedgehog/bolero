@@ -11,9 +11,12 @@
 //! ## Commands
 //!
 //! - `start <root>` assigns a new campaign ID.
-//! - `list <root> -- ...` saves the test list for this campaign.
+//! - `list <root> [--runner nextest|libtest] -- ...` saves the test list for
+//!   this campaign.
 //! - `wrap -- <command>...` runs one test under libFuzzer as a nextest
 //!   run-wrapper.
+//! - `run <root> [--jobs N] -- <test binary>...` starts a campaign, saves the
+//!   full list and runs each non-ignored test through `wrap` without nextest.
 //! - `stats <root> [--top N]` writes `stats.tsv` and `stats.jsonl` and prints a
 //!   summary without changing any property directory.
 //! - `prune <root> [--whole-suite]` removes obsolete test directories and
@@ -34,6 +37,7 @@ mod process;
 mod prune;
 mod record;
 mod replay;
+mod run;
 mod runner;
 mod stats;
 mod wrap;
@@ -43,7 +47,9 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign wrap -- <command> [<arg>...]
        bolero-campaign stats <campaign root> [--top N]
-       bolero-campaign list <campaign root> -- <command> [<arg>...]
+       bolero-campaign run <campaign root> [--jobs N] -- [<name>=]<test binary>...
+       bolero-campaign list <campaign root> [--runner nextest] -- <command> [<arg>...]
+       bolero-campaign list <campaign root> --runner libtest -- [<name>=]<test binary>...
        bolero-campaign prune <campaign root> [--whole-suite]
        bolero-campaign calibrate <campaign root> <calibration file> [--whole-suite]
        bolero-campaign replay -- <command> [<arg>...]";
@@ -61,6 +67,7 @@ fn main() -> ExitCode {
         Some("list") => list::main(&args[1..]),
         Some("calibrate") => calibrate::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
+        Some("run") => run::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };
     match result {

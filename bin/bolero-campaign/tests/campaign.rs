@@ -54,6 +54,50 @@ fn list_keeps_the_runners_list() {
 }
 
 #[test]
+fn list_asks_libtest_binaries() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("t-0123456789abcdef");
+    fs::write(&script, "#!/bin/sh\nprintf 'a::b: test\\nc: bench\\n'\n").unwrap();
+    fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let r = root_str(root.path());
+    let named = format!("other={}", script.display());
+    let id = start(root.path());
+    let out = tool(
+        &[
+            "list",
+            r,
+            "--runner",
+            "libtest",
+            "--",
+            script.to_str().unwrap(),
+            &named,
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(root.path().join(".tests")).unwrap(),
+        format!("# campaign {id}\nt/a__b\nother/a__b\n")
+    );
+    // Binaries with the same name would share corpora.
+    let out = tool(
+        &[
+            "list",
+            r,
+            "--runner",
+            "libtest",
+            "--",
+            script.to_str().unwrap(),
+            script.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
 fn list_refuses_an_empty_or_failed_list() {
     let root = tempfile::tempdir().unwrap();
     let r = root_str(root.path());

@@ -122,7 +122,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
 
     // Only the fuzzing run should write the report.
     cmd.env("BOLERO_REPORT", dir.report());
-    let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log())?;
+    let status = process::run_teed(cmd, &dir.stdout_log(), &dir.stderr_log(), config.echo)?;
     record.exit = Some(match (status.code(), status.signal()) {
         (Some(code), _) => Exit::Code(code),
         (None, Some(signal)) => Exit::Signal(signal),

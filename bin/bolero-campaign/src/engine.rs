@@ -61,7 +61,7 @@ impl LibFuzzer {
 }
 
 /// A path as one libFuzzer argument.
-fn arg(path: &Path) -> Result<String> {
+pub fn arg(path: &Path) -> Result<String> {
     let s = path
         .to_str()
         .with_context(|| format!("{} is not UTF-8", path.display()))?;

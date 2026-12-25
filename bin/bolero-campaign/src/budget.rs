@@ -82,6 +82,14 @@ impl Budget {
     }
 }
 
+/// Checks that every row in `index` has the fields [`Budget::choose`] needs.
+pub fn check(index: &std::path::Path) -> Result<()> {
+    std::fs::read_to_string(index)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| keyed(&text).map(|_| ()))
+        .with_context(|| format!("reading the calibration {}", index.display()))
+}
+
 /// Pairs each property key with its original JSON line.
 pub fn keyed(text: &str) -> Result<Vec<(String, &str)>> {
     text.lines()
