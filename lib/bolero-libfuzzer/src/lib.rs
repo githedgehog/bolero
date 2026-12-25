@@ -17,7 +17,7 @@ pub mod fuzzer {
     use crate::report::{Event, Stats};
     use bolero_engine::report::{Recorder, Totals, REPORT_ENV};
     use bolero_engine::{
-        driver, input, panic, Engine, Failure, Never, ScopedEngine, TargetLocation, Test,
+        driver, input, panic, Engine, Failure, Input, Never, ScopedEngine, TargetLocation, Test,
     };
     use core::time::Duration;
     use std::{
@@ -37,6 +37,7 @@ pub mod fuzzer {
         // added by bolero-fixes.patch
         fn BoleroLibFuzzerSetObserver(observer: Option<extern "C" fn(c_int, *const Stats)>);
         fn BoleroLibFuzzerCheckpoint();
+        fn BoleroLibFuzzerStartClock();
     }
 
     type TestFn<'a> = &'a mut dyn FnMut(&[u8]);
@@ -337,9 +338,37 @@ pub mod fuzzer {
         std::process::exit(1);
     }
 
-    /// Publishes a report before the process aborts on a failed input.
-    fn checkpoint() {
+    /// Checkpoint the failure and print the error before shrinking or
+    /// replaying the input. Either operation can time out.
+    fn failed(error: &panic::PanicError, next: &str) {
         unsafe { BoleroLibFuzzerCheckpoint() }
+        eprintln!("test failed; {next}...\n{error}");
+    }
+
+    /// Restart the per-input timeout for the next operation.
+    fn start_clock() {
+        unsafe { BoleroLibFuzzerStartClock() }
+    }
+
+    /// Give each shrink attempt its own timeout. Shrinking can span many
+    /// test runs and exceed a single input's time budget.
+    struct Timed<'a, T>(&'a mut T);
+
+    impl<T: Test> Test for Timed<'_, T> {
+        type Value = T::Value;
+
+        fn test<I: Input<Result<bool, panic::PanicError>>>(
+            &mut self,
+            input: &mut I,
+        ) -> Result<bool, panic::PanicError> {
+            start_clock();
+            self.0.test(input)
+        }
+
+        fn generate_value<I: Input<Self::Value>>(&self, input: &mut I) -> Self::Value {
+            start_clock();
+            self.0.generate_value(input)
+        }
     }
 
     /// One fuzzer, and so one run, per process.
@@ -429,9 +458,9 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
-                        checkpoint();
-                        eprintln!("test failed; shrinking input...");
+                        failed(&error, "shrinking input");
 
+                        let mut test = Timed(&mut test);
                         let shrunken = test.shrink(slice.to_vec(), None, options);
 
                         if let Some(shrunken) = shrunken {
@@ -458,6 +487,7 @@ pub mod fuzzer {
                             );
                         }
 
+                        start_clock();
                         bolero_engine::test_context::invoke_on_failure();
                         std::process::abort();
                     }
@@ -523,7 +553,7 @@ pub mod fuzzer {
                         report.on_result(is_valid);
                     }
                     Err(error) => {
-                        checkpoint();
+                        failed(&error, "running input again");
                         // No shrinking in scoped mode: set the Failure phase and replay
                         // the same input so the application can capture diagnostic
                         // output, then invoke the failure callback before aborting.
@@ -544,6 +574,7 @@ pub mod fuzzer {
                             }
                         );
 
+                        start_clock();
                         bolero_engine::test_context::invoke_on_failure();
                         std::process::abort();
                     }

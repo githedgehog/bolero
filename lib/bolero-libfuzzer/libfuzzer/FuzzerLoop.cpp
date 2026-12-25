@@ -20,6 +20,9 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
+#include <signal.h>
+#endif
 
 #if defined(__has_include)
 #if __has_include(<sanitizer / lsan_interface.h>)
@@ -133,6 +136,26 @@ void Fuzzer::BoleroProgress(int Event) {
 void Fuzzer::BoleroCheckpoint() {
   if (BoleroLooping)
     NotifyBoleroObserver(kBoleroPulse);
+}
+
+static int64_t Milliseconds(system_clock::time_point Time) {
+  return duration_cast<milliseconds>(Time.time_since_epoch()).count();
+}
+
+// bolero: Give the next operation a fresh per-input timeout.
+void Fuzzer::BoleroStartClock() {
+  UnitStartTime = system_clock::now();
+  if (Options.UnitTimeoutSec > 0)
+    BoleroUnitDeadline.store(Milliseconds(UnitStartTime) +
+                                 int64_t(Options.UnitTimeoutSec) * 1000,
+                             std::memory_order_relaxed);
+}
+
+void Fuzzer::BoleroInputFailed() {
+  // Reset the deadline before marking the input as failed.
+  BoleroStartClock();
+  BoleroUnitFailed.store(true, std::memory_order_relaxed);
+  BoleroCheckpoint();
 }
 
 // bolero: edge coverage has not grown for -plateau_doublings doublings of the
@@ -385,8 +408,15 @@ void Fuzzer::AlarmCallback() {
   // In Windows and Fuchsia, Alarm callback is executed by a different thread.
   // NetBSD's current behavior needs this change too.
 #if !LIBFUZZER_WINDOWS && !LIBFUZZER_NETBSD && !LIBFUZZER_FUCHSIA
-  if (!InFuzzingThread())
+  if (!InFuzzingThread()) {
+    // bolero: Under libtest, SIGALRM can reach the main thread while a
+    // worker runs the target. Forward only overdue alarms to avoid
+    // interrupting a target still within its time budget.
+    int64_t Deadline = BoleroUnitDeadline.load(std::memory_order_relaxed);
+    if (Deadline && Milliseconds(system_clock::now()) >= Deadline)
+      pthread_kill(BoleroFuzzingThread, SIGALRM);
     return;
+  }
 #endif
   if (!RunningUserCallback)
     return; // We have not started running units yet.
@@ -403,6 +433,18 @@ void Fuzzer::AlarmCallback() {
     Printf("ALARM: working on the last Unit for %zd seconds\n", Seconds);
     Printf("       and the timeout value is %d (use -timeout=N to change)\n",
            Options.UnitTimeoutSec);
+    // bolero: Shrinking or reporting timed out after the test failed.
+    // Save the original input and preserve the failure exit code.
+    if (BoleroUnitFailed.load(std::memory_order_relaxed)) {
+      Printf("==%lu== ERROR: bolero: the test failed, and then shrinking or "
+             "reporting the input hung; this is the input as it failed\n",
+             GetPid());
+      DumpCurrentUnit("crash-");
+      PrintStackTrace();
+      Printf("SUMMARY: bolero: test failure, not shrunk\n");
+      PrintFinalStats();
+      _Exit(Options.ErrorExitCode);
+    }
     DumpCurrentUnit("timeout-");
     Printf("==%lu== ERROR: libFuzzer: timeout after %d seconds\n", GetPid(),
            Seconds);
@@ -716,10 +758,11 @@ ATTRIBUTE_NOINLINE void Fuzzer::ExecuteCallback(const uint8_t *Data,
   {
     ScopedEnableMsanInterceptorChecks S;
     AllocTracer.Start(Options.TraceMalloc);
-    UnitStartTime = system_clock::now();
+    BoleroStartClock();
     TPC.ResetMaps();
     RunningUserCallback = true;
     int Res = CB(DataCopy, Size);
+    BoleroUnitDeadline.store(0, std::memory_order_relaxed);
     RunningUserCallback = false;
     UnitStopTime = system_clock::now();
     (void)Res;
@@ -1064,9 +1107,16 @@ BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
 // bolero: The target calls this on failure before aborting. Bypass the
 // periodic rate limit so even short runs can save their progress. Never
 // call the observer from a signal handler.
+// A subsequent hang preserves the original failure classification.
 ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
   if (fuzzer::F)
-    fuzzer::F->BoleroCheckpoint();
+    fuzzer::F->BoleroInputFailed();
+}
+
+// bolero: Reset the timeout for each shrink attempt and failure callback.
+ATTRIBUTE_INTERFACE void BoleroLibFuzzerStartClock() {
+  if (fuzzer::F)
+    fuzzer::F->BoleroStartClock();
 }
 
 ATTRIBUTE_INTERFACE size_t
