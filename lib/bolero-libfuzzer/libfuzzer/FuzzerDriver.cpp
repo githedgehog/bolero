@@ -554,7 +554,15 @@ void Merge(Fuzzer *F, FuzzingOptions &Options,
   if (!Complete)
     exit(1);
   for (auto &Path : NewFiles) {
-    Unit U = FileToVector(Path, Options.MaxLen);
+    Unit U = FileToVector(Path, Options.MaxLen, /*ExitOnError=*/false);
+    // This selected input contributed coverage. Skipping it now could
+    // lose coverage shared by other inputs that the merge discarded.
+    if (U.empty()) {
+      Printf("ERROR: bolero: %s was run, but is now gone, empty or not readable; "
+             "the merged corpus is not complete, so merge again\n",
+             Path.c_str());
+      exit(1);
+    }
     std::string Written = F->WriteToOutputCorpus(U);
     if (FileToVector(Written, 0, /*ExitOnError=*/false) != U) {
       Printf("ERROR: bolero: could not write %s; the merged corpus is not "

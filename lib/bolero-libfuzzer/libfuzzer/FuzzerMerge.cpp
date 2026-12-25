@@ -15,6 +15,8 @@
 #include "FuzzerTracePC.h"
 #include "FuzzerUtil.h"
 
+#include <cerrno>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -196,6 +198,15 @@ std::set<uint32_t> Merger::AllFeatures() const {
   return S;
 }
 
+// bolero: Distinguish a missing path from other open failures.
+static bool IsUnreadable(const std::string &Path) {
+  if (FILE *F = fopen(Path.c_str(), "rb")) {
+    fclose(F);
+    return false;
+  }
+  return errno != ENOENT;
+}
+
 // Inner process. May crash if the target crashes.
 void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
                                              bool IsSetCoverMerge) {
@@ -234,7 +245,20 @@ void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
   std::set<const TracePC::PCTableEntry *> AllPCs;
   for (size_t i = M.FirstNotProcessedFile; i < M.Files.size(); i++) {
     Fuzzer::MaybeExitGracefully();
-    auto U = FileToVector(M.Files[i].Name);
+    auto U = FileToVector(M.Files[i].Name, 0, /*ExitOnError=*/false);
+    // bolero: Only nonempty files enter the input list. Record size zero
+    // for a file removed or emptied since listing so a future merge can
+    // retry it. Other open errors fail the merge.
+    if (U.empty()) {
+      if (IsUnreadable(M.Files[i].Name)) {
+        Printf("ERROR: bolero: could not read '%s'\n", M.Files[i].Name.c_str());
+        exit(1);
+      }
+      OF << "STARTED " << i << " 0\nFT " << i << "\nCOV " << i << "\n";
+      FlushOrExit();
+      Recorded = FileSize(CFPath);
+      continue;
+    }
     if (U.size() > MaxInputLen) {
       U.resize(MaxInputLen);
       U.shrink_to_fit();
@@ -481,7 +505,11 @@ bool CrashResistantMerge(const std::vector<std::string> &Args,
         VPrintf(V, "MERGE-OUTER: '%s' will be skipped as unlucky "
                "(merge has stumbled on it the last time)\n",
                M.LastFailure.c_str());
-      if (!ListsInputs(M, OldCorpus, NewCorpus)) {
+      // bolero: Recheck previously missing inputs in case they reappeared.
+      bool SomeGone = false;
+      for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
+        SomeGone |= !M.Files[i].Size;
+      if (SomeGone || !ListsInputs(M, OldCorpus, NewCorpus)) {
         // bolero: Reuse coverage only if every previously processed input
         // is still present. Later records can omit coverage from earlier
         // inputs, so dropping one can invalidate the remaining records.
@@ -490,7 +518,9 @@ bool CrashResistantMerge(const std::vector<std::string> &Args,
           for (auto &SF : *Corpus)
             Inputs.insert(SF.File);
         for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
-          if (Inputs.count(M.Files[i].Name)) {
+          if (!M.Files[i].Size) {
+            // A skipped input contributed no coverage to later records.
+          } else if (Inputs.count(M.Files[i].Name)) {
             KnownFiles.push_back(M.Files[i]);
           } else {
             KnownFiles.clear();
@@ -583,6 +613,13 @@ bool CrashResistantMerge(const std::vector<std::string> &Args,
           "MERGE-OUTER: consumed %zdMb (%zdMb rss) to parse the control file\n",
           M.ApproximateMemoryConsumption() >> 20, GetPeakRSSMb());
 
+  size_t NumGone = 0;
+  for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
+    NumGone += !M.Files[i].Size;
+  if (NumGone)
+    Printf("INFO: bolero: %zd of %zd files were gone before the merge got to "
+           "them\n",
+           NumGone, M.Files.size());
   bool Complete = M.FirstNotProcessedFile >= M.Files.size();
   if (!Complete)
     Printf("ERROR: bolero: the merge processed only %zd of %zd files\n",
