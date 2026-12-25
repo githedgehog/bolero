@@ -30,9 +30,9 @@ pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
 /// limit. The order is random, so successive runs work through a corpus
 /// larger than the budget.
 ///
-/// `all` replays every file, untimed and on top of the test's own iterations
-/// and time, which start once the replay is done: for a coverage run, where the
-/// corpus is the point.
+/// `all` replays every listed file without consuming the test's iteration
+/// or time budget. Replay proceeds even if earlier inputs have exhausted
+/// the time budget. Use this mode for coverage runs.
 pub const CORPUS_REPLAY_ENV: &str = "BOLERO_CORPUS_REPLAY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +126,10 @@ fn listed_dir_tests(dirs: Option<std::ffi::OsString>) -> impl Iterator<Item = Na
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| dir_tests(Some(dir)))
 }
+
+/// A group of test inputs. A timeout stops iteration over this group
+/// so the engine can still run untimed inputs in later groups.
+type Inputs = Box<dyn Iterator<Item = NamedTest>>;
 
 /// How the test time limit applies to one input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,25 +276,34 @@ impl TestEngine {
     }
 
     #[cfg(fuzzing_random)]
-    fn tests(&self) -> impl Iterator<Item = NamedTest> {
-        self.seed_tests().map(|t| t.into()).chain(
-            self.rng_tests(self.rng_cfg.iterations_or_default())
-                .map(|t| t.into()),
-        )
+    fn tests(&self) -> Vec<Inputs> {
+        vec![
+            Box::new(self.seed_tests().map(|t| t.into())),
+            Box::new(
+                self.rng_tests(self.rng_cfg.iterations_or_default())
+                    .map(|t| t.into()),
+            ),
+        ]
     }
 
     #[cfg(not(fuzzing_random))]
-    fn tests(&self) -> impl Iterator<Item = NamedTest> {
+    fn tests(&self) -> Vec<Inputs> {
         let (listed, generated) = self.listed_corpus_tests(CorpusReplay::from_env());
-        self.seed_tests()
+        let before = self
+            .seed_tests()
             .map(|t| t.into())
             .chain(self.file_tests(["crashes"].iter().cloned()))
             .chain(self.file_tests(["afl_state", "crashes"].iter().cloned()))
-            .chain(self.file_tests(["afl_state", "hangs"].iter().cloned()))
-            .chain(listed)
-            .chain(self.file_tests(["corpus"].iter().cloned()))
+            .chain(self.file_tests(["afl_state", "hangs"].iter().cloned()));
+        let after = self
+            .file_tests(["corpus"].iter().cloned())
             .chain(self.file_tests(["afl_state", "queue"].iter().cloned()))
-            .chain(self.rng_tests(generated).map(|t| t.into()))
+            .chain(self.rng_tests(generated).map(|t| t.into()));
+        vec![
+            Box::new(before),
+            Box::new(listed.into_iter()),
+            Box::new(after),
+        ]
     }
 
     fn run_with_value<T>(self, test: T, options: driver::Options) -> bolero_engine::Never
@@ -539,7 +552,7 @@ impl TestEngine {
 
     fn run_inputs<S, T>(
         &self,
-        tests: impl Iterator<Item = NamedTest>,
+        parts: Vec<Inputs>,
         mut state: S,
         mut testfn: T,
         shrink_enabled: bool,
@@ -581,59 +594,61 @@ impl TestEngine {
         // Counts the inputs that ran, not those skipped.
         let mut iteration = 0;
 
-        for input in tests {
-            let elapsed = start_time.elapsed().saturating_sub(untimed_spent);
-            match time_check(input.timing, elapsed, test_time) {
-                TimeCheck::Run => {}
-                TimeCheck::Skip => continue,
-                TimeCheck::Stop => {
-                    if let Some(limit) = test_time {
-                        outcome.on_exit(outcome::ExitReason::MaxDurationExceeded {
-                            limit,
-                            default: self.rng_cfg.test_time.is_none(),
+        for part in parts {
+            for input in part {
+                let elapsed = start_time.elapsed().saturating_sub(untimed_spent);
+                match time_check(input.timing, elapsed, test_time) {
+                    TimeCheck::Run => {}
+                    TimeCheck::Skip => continue,
+                    TimeCheck::Stop => {
+                        if let Some(limit) = test_time {
+                            outcome.on_exit(outcome::ExitReason::MaxDurationExceeded {
+                                limit,
+                                default: self.rng_cfg.test_time.is_none(),
+                            });
+                        }
+                        break;
+                    }
+                }
+
+                outcome.on_named_test(&input.data);
+
+                // Clear any on_failure callback from the previous iteration, then update
+                // the context for this iteration.
+                bolero_engine::test_context::clear_on_failure();
+                bolero_engine::test_context::update(|ctx| {
+                    ctx.input = match &input.data {
+                        input::Test::Rng(t) => bolero_engine::TestInput::new(Some(t.seed), None),
+                        input::Test::File(f) => {
+                            bolero_engine::TestInput::new(None, Some(f.path.clone()))
+                        }
+                    };
+                    ctx.iteration = iteration;
+                    ctx.run_phase = bolero_engine::RunPhase::Normal;
+                });
+                iteration += 1;
+
+                let input_start = std::time::Instant::now();
+                let result = testfn(&mut state, &input.data);
+                if input.timing == Timing::Untimed {
+                    untimed_spent += input_start.elapsed();
+                }
+
+                match result {
+                    Ok(is_valid) => {
+                        report.on_result(is_valid);
+                    }
+                    Err(err) => {
+                        bolero_engine::test_context::update(|ctx| {
+                            ctx.run_phase = bolero_engine::RunPhase::Failure;
                         });
+                        bolero_engine::test_context::invoke_on_failure();
+                        bolero_engine::panic::forward_panic(true);
+                        outcome.on_exit(outcome::ExitReason::TestFailure);
+                        drop(outcome);
+                        eprintln!("{err}");
+                        panic!("test failed");
                     }
-                    break;
-                }
-            }
-
-            outcome.on_named_test(&input.data);
-
-            // Clear any on_failure callback from the previous iteration, then update
-            // the context for this iteration.
-            bolero_engine::test_context::clear_on_failure();
-            bolero_engine::test_context::update(|ctx| {
-                ctx.input = match &input.data {
-                    input::Test::Rng(t) => bolero_engine::TestInput::new(Some(t.seed), None),
-                    input::Test::File(f) => {
-                        bolero_engine::TestInput::new(None, Some(f.path.clone()))
-                    }
-                };
-                ctx.iteration = iteration;
-                ctx.run_phase = bolero_engine::RunPhase::Normal;
-            });
-            iteration += 1;
-
-            let input_start = std::time::Instant::now();
-            let result = testfn(&mut state, &input.data);
-            if input.timing == Timing::Untimed {
-                untimed_spent += input_start.elapsed();
-            }
-
-            match result {
-                Ok(is_valid) => {
-                    report.on_result(is_valid);
-                }
-                Err(err) => {
-                    bolero_engine::test_context::update(|ctx| {
-                        ctx.run_phase = bolero_engine::RunPhase::Failure;
-                    });
-                    bolero_engine::test_context::invoke_on_failure();
-                    bolero_engine::panic::forward_panic(true);
-                    outcome.on_exit(outcome::ExitReason::TestFailure);
-                    drop(outcome);
-                    eprintln!("{err}");
-                    panic!("test failed");
                 }
             }
         }
@@ -876,7 +891,7 @@ mod corpus_dirs_tests {
     /// Returns the name and iteration number of each input that ran.
     /// Generated inputs use the name `generated`. The test sleeps for 510 ms
     /// on inputs named `slow`.
-    fn run(limit: Duration, tests: impl Iterator<Item = NamedTest>) -> Vec<(String, u64)> {
+    fn run(limit: Duration, parts: Vec<Inputs>) -> Vec<(String, u64)> {
         let mut engine = TestEngine::new(TargetLocation {
             package_name: "bolero",
             manifest_dir: "",
@@ -890,7 +905,7 @@ mod corpus_dirs_tests {
         engine.rng_cfg.test_time = Some(limit);
         let mut ran = vec![];
         engine.run_inputs(
-            tests,
+            parts,
             &mut ran,
             |ran, input| {
                 let name = match input {
@@ -922,13 +937,38 @@ mod corpus_dirs_tests {
     }
 
     #[test]
+    fn the_limit_ends_only_the_part_it_is_reached_in() {
+        let made = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = made.clone();
+        let crashes = std::iter::once(file("slow", Timing::Limited)).chain(
+            std::iter::repeat_with(move || {
+                counter.set(counter.get() + 1);
+                file("crash", Timing::Limited)
+            })
+            // Bound the iterator so a regression cannot hang the test.
+            .take(1000),
+        );
+        let listed = [file("a", Timing::Untimed), file("b", Timing::Untimed)];
+        let generated = std::iter::repeat_with(|| input::RngTest { seed: 0 }.into()).take(1000);
+        let parts: Vec<Inputs> = vec![
+            Box::new(crashes),
+            Box::new(listed.into_iter()),
+            Box::new(generated),
+        ];
+        let ran = run(Duration::from_millis(40), parts);
+        let names: Vec<_> = ran.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["slow", "a", "b"]);
+        assert_eq!(made.get(), 1, "the limit cuts off the files not yet read");
+    }
+
+    #[test]
     fn a_skipped_file_is_not_an_iteration() {
         let tests = [
             file("slow", Timing::Limited),
             file("skipped", Timing::FirstHalf),
             file("last", Timing::Untimed),
         ];
-        let ran = run(Duration::from_secs(1), tests.into_iter());
+        let ran = run(Duration::from_secs(1), vec![Box::new(tests.into_iter())]);
         assert_eq!(ran, [("slow".into(), 0), ("last".into(), 1)]);
     }
 
