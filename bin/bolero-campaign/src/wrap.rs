@@ -67,7 +67,7 @@ pub fn main(command: &[OsString]) -> Result<u8> {
         None => Vec::new(),
     };
     // Validate settings before clearing the previous run's records.
-    let budget = Budget::choose(&config);
+    let budget = Budget::choose(&config, &PropertyDir::key(&property.binary, &property.test))?;
     let engine: Box<dyn Engine> = match config.engine {
         EngineKind::LibFuzzer => Box::new(LibFuzzer {
             flags: config.libfuzzer_flags.clone(),

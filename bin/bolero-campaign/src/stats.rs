@@ -9,6 +9,9 @@
 //! Mark results from previous campaigns as `earlier` and exclude them from the
 //! summary totals. Property directories remain unchanged, so `stats` can run
 //! during a campaign. Leave cleanup to `prune`.
+//!
+//! Later campaigns can use `stats.jsonl` for calibration. Keep the field names
+//! and order stable for readers of that file.
 
 use crate::{
     campaign,
@@ -158,6 +161,21 @@ impl Row {
     /// alone cannot distinguish these cases.
     fn never_ended(&self) -> bool {
         self.wrapped && self.exit.is_none() && self.source == Source::None
+    }
+
+    fn news(&self) -> News {
+        let passed = self.exit.is_some_and(Exit::passed);
+        // Require a final report to distinguish fuzzing from replay alone.
+        let fuzzed = self.source == Source::Report && self.counters.fuzz_execs > Some(0);
+        if self.earlier {
+            News::Seen
+        } else if !self.failing.is_empty() || passed && fuzzed {
+            News::Result
+        } else if passed {
+            News::Seen
+        } else {
+            News::None
+        }
     }
 }
 
@@ -407,6 +425,40 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
     }
     rows.sort_by(|a, b| a.binary.cmp(&b.binary).then_with(|| a.test.cmp(&b.test)));
     Ok((rows, rule))
+}
+
+/// What a row tells calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    /// This campaign found a failing input or passed after fuzzing.
+    Result,
+    /// The property has run before, but this result cannot clear an earlier
+    /// finding.
+    Seen,
+    /// The run was interrupted or failed without a finding.
+    None,
+}
+
+/// A JSON row and the information needed to update calibration.
+pub struct Line {
+    /// The property's directory (see [`PropertyDir::key`]).
+    pub key: String,
+    /// The row in `stats.jsonl`.
+    pub json: String,
+    pub news: News,
+}
+
+/// Builds calibration rows directly from campaign data.
+pub fn lines(root: &Path) -> Result<Vec<Line>> {
+    let (rows, _) = collect(root)?;
+    Ok(rows
+        .iter()
+        .map(|row| Line {
+            key: PropertyDir::key(&row.binary, &row.test),
+            json: row.json(),
+            news: row.news(),
+        })
+        .collect())
 }
 
 /// A value as a TSV cell or a JSON value.

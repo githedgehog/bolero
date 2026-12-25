@@ -165,6 +165,33 @@ fn the_last_runs_records_go_and_the_corpus_stays() {
 }
 
 #[test]
+fn calibration_sets_the_budget() {
+    let root = tempfile::tempdir().unwrap();
+    // The previous campaign has no row for this property.
+    let index = root.path().join("stats.jsonl");
+    fs::write(
+        &index,
+        "{\"binary\":\"my-crate::fuzz\",\"test\":\"other\",\"classes\":[]}\n",
+    )
+    .unwrap();
+    let out = wrap(
+        root.path(),
+        &[
+            ("BOLERO_CAMPAIGN_CALIBRATED", index.to_str().unwrap()),
+            ("BOLERO_CAMPAIGN_NEW_FACTOR", "4"),
+            ("BOLERO_CAMPAIGN_MERGE_SECONDS", "0"),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert_eq!(
+        record(&dir)["budget"],
+        serde_json::json!({"seconds": 28, "reason": "new"})
+    );
+    assert!(read(dir.join("stdout.log")).contains("-max_total_time=28"));
+}
+
+#[test]
 fn without_a_runner_it_refuses() {
     let root = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
@@ -303,4 +330,18 @@ fn a_signal_to_the_wrapper_alone_stops_the_command() {
     assert!(started.elapsed() < Duration::from_secs(30));
     let exit = record(&root.path().join("b/t"))["exit"].clone();
     assert_eq!(exit, serde_json::json!({"signal": 15}));
+}
+
+#[test]
+fn a_mistake_leaves_the_last_runs_records() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(wrap(root.path(), &[]).status.success());
+    let missing = [
+        ("BOLERO_CAMPAIGN_CALIBRATED", "/none/stats.jsonl"),
+        ("BOLERO_CAMPAIGN_NEW_FACTOR", "4"),
+    ];
+    let out = wrap(root.path(), &missing);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let dir = root.path().join("my-crate__fuzz/m__prop");
+    assert!(dir.join("report.json").exists() && dir.join("merge.log").exists());
 }

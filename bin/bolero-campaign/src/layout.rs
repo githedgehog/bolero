@@ -109,7 +109,7 @@ impl PropertyDir {
         Self(path)
     }
 
-    /// The property's key: `<slug(binary)>/<slug(test)>`.
+    /// The property's key in a calibration index: `<slug(binary)>/<slug(test)>`.
     pub fn key(binary: &str, test: &str) -> String {
         format!("{}/{}", slug(binary), slug(test))
     }

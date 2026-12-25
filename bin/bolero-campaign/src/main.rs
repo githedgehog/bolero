@@ -18,8 +18,11 @@
 //!   summary without changing any property directory.
 //! - `prune <root> [--whole-suite]` removes obsolete test directories and
 //!   cleans up passing tests that kept no inputs or report.
+//! - `calibrate <root> <file> [--whole-suite]` updates the budget index for
+//!   later campaigns.
 
 mod budget;
+mod calibrate;
 mod campaign;
 mod config;
 mod engine;
@@ -38,7 +41,8 @@ const USAGE: &str = "usage: bolero-campaign start <campaign root>
        bolero-campaign wrap -- <command> [<arg>...]
        bolero-campaign stats <campaign root> [--top N]
        bolero-campaign list <campaign root> -- <command> [<arg>...]
-       bolero-campaign prune <campaign root> [--whole-suite]";
+       bolero-campaign prune <campaign root> [--whole-suite]
+       bolero-campaign calibrate <campaign root> <calibration file> [--whole-suite]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -50,6 +54,7 @@ fn main() -> ExitCode {
         Some("start") => campaign::main(&args[1..]),
         Some("stats") => stats::main(&args[1..]),
         Some("list") => list::main(&args[1..]),
+        Some("calibrate") => calibrate::main(&args[1..]),
         Some("prune") => prune::main(&args[1..]),
         _ => Err(anyhow::anyhow!("{USAGE}")),
     };

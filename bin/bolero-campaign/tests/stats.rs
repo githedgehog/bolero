@@ -253,7 +253,7 @@ fn only_this_campaigns_results_count() {
             )
         })
         .collect();
-    // The unreached property keeps its row.
+    // The unreached property keeps its row, for the next calibration.
     assert_eq!(
         found,
         [
@@ -300,6 +300,159 @@ fn a_test_that_never_ended_did_not_fuzz_but_is_not_lost() {
     let (summary, rows) = stats(r);
     assert!(summary.starts_with("0 properties fuzzed\n"), "{summary}");
     assert_eq!(rows[0]["classes"], serde_json::json!(["unfinished"]));
+}
+
+fn calibrate(root: &Path, file: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .args(["calibrate".as_ref(), root.as_os_str(), file.as_os_str()])
+        .output()
+        .unwrap()
+}
+
+/// A CI cache may restore corpora and calibration without records. Preserve
+/// calibration for properties the campaign never reached.
+#[test]
+fn calibration_keeps_what_a_campaign_did_not_learn() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    let file = r.join("calibration/all.jsonl");
+    let done = report(true, 20_010, 55);
+    fs::write(r.join(".started"), "now\n").unwrap();
+    fs::write(
+        r.join(".tests"),
+        "# campaign now\nb/ran\nb/unreached\nb/hung\nb/fresh\nb/stopped\nb/replayed\nb/broken\nb/silent\nb/garbled\n",
+    )
+    .unwrap();
+    property(
+        r,
+        "calibration",
+        &[(
+            "all.jsonl",
+            r#"{"binary":"b","test":"ran","classes":["finding"]}
+{"binary":"b","test":"unreached","classes":["finding"]}
+{"binary":"b","test":"hung","classes":["finding"]}
+{"binary":"b","test":"stopped","classes":["finding"]}
+{"binary":"b","test":"replayed","classes":["finding"]}
+{"binary":"b","test":"broken","classes":[]}
+{"binary":"b","test":"silent","classes":["finding"]}
+{"binary":"b","test":"garbled","classes":["finding"]}
+{"binary":"b","test":"deleted","classes":[]}
+"#,
+        )],
+    );
+    let hung = |test: &str| {
+        serde_json::json!({"schema": 1, "campaign": "now", "binary": "b", "test": test}).to_string()
+    };
+    property(r, "b/unreached", &[("corpus/input", "x")]);
+    property(r, "b/hung", &[("record.json", &hung("hung"))]);
+    property(r, "b/fresh", &[("record.json", &hung("fresh"))]);
+
+    let before = fs::read_to_string(&file).unwrap();
+    let out = calibrate(r, &file);
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("no test ran"), "{error}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    property(
+        r,
+        "b/ran",
+        &[
+            ("report.json", &done),
+            ("record.json", &record("now", "ran", 0, &[])),
+        ],
+    );
+    // Compare an interruption after seed replay, a replay-only pass and a new
+    // finding.
+    property(
+        r,
+        "b/stopped",
+        &[
+            ("report.json", &report(false, 10, 50)),
+            ("record.json", &record("now", "stopped", 72, &[])),
+        ],
+    );
+    property(
+        r,
+        "b/replayed",
+        &[
+            ("report.json", &report(true, 10, 50)),
+            ("record.json", &record("now", "replayed", 0, &[])),
+        ],
+    );
+    property(
+        r,
+        "b/broken",
+        &[
+            ("report.json", &report(false, 1_010, 55)),
+            ("artifacts/crash-1", "x"),
+            (
+                "record.json",
+                &found("now", "broken", 77, &[], &["crash-1"]),
+            ),
+        ],
+    );
+    // Both tests passed without evidence of fuzzing.
+    let passed = |test| record("now", test, 0, &[]);
+    property(
+        r,
+        "b/silent",
+        &[("corpus/input", "x"), ("record.json", &passed("silent"))],
+    );
+    property(
+        r,
+        "b/garbled",
+        &[("report.json", "{"), ("record.json", &passed("garbled"))],
+    );
+    // An incomplete list could discard a result from this campaign.
+    let tests = fs::read_to_string(r.join(".tests")).unwrap();
+    fs::write(r.join(".tests"), tests.replace("b/ran\n", "")).unwrap();
+    let out = calibrate(r, &file);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    fs::write(r.join(".tests"), tests).unwrap();
+
+    let out = calibrate(r, &file);
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["test"].as_str().unwrap(),
+                row["classes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"finding".into()),
+            )
+        })
+        .collect();
+    // `fresh` never ran, so it stays new.
+    assert_eq!(
+        kept,
+        [
+            ("broken", true),
+            ("garbled", true),
+            ("hung", true),
+            ("ran", false),
+            ("replayed", true),
+            ("silent", true),
+            ("stopped", true),
+            ("unreached", true),
+        ]
+    );
+    // A relative filename needs no parent directory.
+    let out = Command::new(env!("CARGO_BIN_EXE_bolero-campaign"))
+        .args(["calibrate".as_ref(), r.as_os_str(), "here.jsonl".as_ref()])
+        .current_dir(r)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(r.join("here.jsonl").exists());
 }
 
 /// A malformed report affects only its own counters.

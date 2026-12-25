@@ -8,6 +8,12 @@ use std::path::PathBuf;
 pub const ROOT: &str = "BOLERO_CAMPAIGN_ROOT";
 /// Required time budget per property, in seconds.
 pub const SECONDS: &str = "BOLERO_CAMPAIGN_SECONDS";
+/// Path to the calibration index in `stats.jsonl` format (see
+/// [`crate::budget`]).
+pub const CALIBRATED: &str = "BOLERO_CAMPAIGN_CALIBRATED";
+/// Budget multiplier for new properties and those with findings. Required with
+/// [`CALIBRATED`].
+pub const NEW_FACTOR: &str = "BOLERO_CAMPAIGN_NEW_FACTOR";
 /// Merge timeout in seconds. Set to 0 to skip merging.
 pub const MERGE_SECONDS: &str = "BOLERO_CAMPAIGN_MERGE_SECONDS";
 /// Fuzzing engine. Currently only `libfuzzer` is supported.
@@ -46,6 +52,8 @@ pub enum EngineKind {
 pub struct Config {
     pub root: PathBuf,
     pub seconds: u64,
+    /// Calibration index and budget multiplier for new properties and findings.
+    pub calibrated: Option<(PathBuf, u64)>,
     pub merge_seconds: u64,
     pub engine: EngineKind,
     pub libfuzzer_flags: String,
@@ -82,6 +90,13 @@ impl Config {
         };
         let root = absolute(ROOT, required(ROOT)?)?;
         let seconds = positive(SECONDS, required(SECONDS)?)?;
+        let calibrated = match get(CALIBRATED) {
+            None => None,
+            Some(index) => Some((
+                absolute(CALIBRATED, index)?,
+                positive(NEW_FACTOR, required(NEW_FACTOR)?)?,
+            )),
+        };
         let merge_seconds = match get(MERGE_SECONDS) {
             None => DEFAULT_MERGE_SECONDS,
             Some(v) => number(MERGE_SECONDS, v)?,
@@ -104,6 +119,7 @@ impl Config {
         Ok(Self {
             root,
             seconds,
+            calibrated,
             merge_seconds,
             engine,
             libfuzzer_flags,
@@ -132,6 +148,7 @@ mod tests {
             Config {
                 root: "/c".into(),
                 seconds: 20,
+                calibrated: None,
                 merge_seconds: 600,
                 engine: EngineKind::LibFuzzer,
                 libfuzzer_flags: String::new(),
@@ -144,11 +161,14 @@ mod tests {
         let c = config(&[
             (ROOT, "/c"),
             (SECONDS, "20"),
+            (CALIBRATED, "/c/stats.jsonl"),
+            (NEW_FACTOR, "4"),
             (MERGE_SECONDS, "0"),
             (ENGINE, "libfuzzer"),
             (LIBFUZZER_FLAGS, "-max_len=4096 -len_control=0"),
         ])
         .unwrap();
+        assert_eq!(c.calibrated, Some(("/c/stats.jsonl".into(), 4)));
         assert_eq!(c.merge_seconds, 0);
         assert_eq!(c.libfuzzer_flags, "-max_len=4096 -len_control=0");
     }
@@ -159,9 +179,17 @@ mod tests {
         assert!(error(&[(SECONDS, "20")]).contains(ROOT));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "")]).contains(SECONDS));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20s")]).contains("whole number"));
+        assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (CALIBRATED, "/i")]).contains(NEW_FACTOR));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "20"), (ENGINE, "afl")]).contains("afl"));
         assert!(error(&[(ROOT, "c"), (SECONDS, "20")]).contains("not an absolute path"));
         assert!(error(&[(ROOT, "/c"), (SECONDS, "0")]).contains("at least 1"));
+        let index = [
+            (ROOT, "/c"),
+            (SECONDS, "20"),
+            (CALIBRATED, "i"),
+            (NEW_FACTOR, "4"),
+        ];
+        assert!(error(&index).contains("not an absolute path"));
         let flags = |flags| {
             let vars = [(ROOT, "/c"), (SECONDS, "20"), (LIBFUZZER_FLAGS, flags)];
             config(&vars).unwrap_err().to_string()
@@ -176,5 +204,12 @@ mod tests {
         ] {
             assert!(flags(flag).contains("not for a campaign"), "{flag}");
         }
+        let factor = [
+            (ROOT, "/c"),
+            (SECONDS, "20"),
+            (CALIBRATED, "/i"),
+            (NEW_FACTOR, "0"),
+        ];
+        assert!(error(&factor).contains("at least 1"));
     }
 }
