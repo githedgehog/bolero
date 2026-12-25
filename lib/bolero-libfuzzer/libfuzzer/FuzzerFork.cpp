@@ -75,6 +75,7 @@ struct FuzzJob {
 
   // Fuzzing Outputs.
   int ExitCode;
+  bool Entered = false;
 
   ~FuzzJob() {
     RemoveFile(CFPath);
@@ -303,7 +304,9 @@ struct JobQueue {
 void WorkerThread(JobQueue *FuzzQ, JobQueue *MergeQ) {
   while (auto Job = FuzzQ->Pop()) {
     // Printf("WorkerThread: job %p\n", Job);
+    BoleroEntry Entry(&Job->Cmd);
     Job->ExitCode = ExecuteCommand(Job->Cmd);
+    Job->Entered = Entry.entered();
     MergeQ->Push(Job);
   }
 }
@@ -392,6 +395,16 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
       break;
     }
     Fuzzer::MaybeExitGracefully();
+    // bolero: A worker that never entered libFuzzer failed to start.
+    // Treat that as fatal even when -ignore_crashes is set.
+    if (!Job->Entered) {
+      Printf("INFO: log from the inner process:\n%s",
+             FileToString(Job->LogPath).c_str());
+      if (!ExitCode)
+        ExitCode = 1;
+      StopJobs();
+      break;
+    }
 
     Env.RunOneMergeJob(Job.get());
 

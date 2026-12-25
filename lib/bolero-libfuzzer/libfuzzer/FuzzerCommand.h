@@ -40,12 +40,13 @@ public:
 
   explicit Command(const Command &Other)
       : Args(Other.Args), CombinedOutAndErr(Other.CombinedOutAndErr),
-        OutputFile(Other.OutputFile) {}
+        OutputFile(Other.OutputFile), ExtraEnv(Other.ExtraEnv) {}
 
   Command &operator=(const Command &Other) {
     Args = Other.Args;
     CombinedOutAndErr = Other.CombinedOutAndErr;
     OutputFile = Other.OutputFile;
+    ExtraEnv = Other.ExtraEnv;
     return *this;
   }
 
@@ -137,6 +138,16 @@ public:
   // Sets whether to redirect the command's stderr to its stdout.
   void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
 
+  // bolero: sets a variable for the relaunched program only.
+  void setVariable(const std::string &Name, const std::string &Value) {
+    for (auto &Var : ExtraEnv)
+      if (Var.first == Name) {
+        Var.second = Value;
+        return;
+      }
+    ExtraEnv.push_back({Name, Value});
+  }
+
   // bolero: the test binary reads libFuzzer flags from
   // BOLERO_LIBFUZZER_ARGS. Reserve argv for libtest arguments.
 
@@ -157,7 +168,7 @@ public:
 
   // Environment overrides for the child process.
   std::vector<std::pair<std::string, std::string>> programEnvironment() const {
-    std::vector<std::pair<std::string, std::string>> Env;
+    std::vector<std::pair<std::string, std::string>> Env(ExtraEnv);
     if (const char *TestName = harnessedTestName()) {
       Env.push_back({"BOLERO_LIBTEST_HARNESS", "1"});
       Env.push_back({"BOLERO_TEST_NAME", TestName});
@@ -239,6 +250,9 @@ private:
 
   // If not empty, stdout is redirected to the named file.
   std::string OutputFile;
+
+  // bolero: variables for the relaunched program only.
+  std::vector<std::pair<std::string, std::string>> ExtraEnv;
 };
 
 } // namespace fuzzer

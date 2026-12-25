@@ -12,12 +12,37 @@ diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
  #include <sstream>
  #include <string>
  #include <vector>
-@@ -135,23 +137,89 @@ public:
+@@ -38,12 +40,13 @@ public:
+ 
+   explicit Command(const Command &Other)
+       : Args(Other.Args), CombinedOutAndErr(Other.CombinedOutAndErr),
+-        OutputFile(Other.OutputFile) {}
++        OutputFile(Other.OutputFile), ExtraEnv(Other.ExtraEnv) {}
+ 
+   Command &operator=(const Command &Other) {
+     Args = Other.Args;
+     CombinedOutAndErr = Other.CombinedOutAndErr;
+     OutputFile = Other.OutputFile;
++    ExtraEnv = Other.ExtraEnv;
+     return *this;
+   }
+ 
+@@ -135,23 +138,99 @@ public:
    // Sets whether to redirect the command's stderr to its stdout.
    void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
  
 -  // Returns a string representation of the command.  On many systems this will
 -  // be the equivalent command line.
++  // bolero: sets a variable for the relaunched program only.
++  void setVariable(const std::string &Name, const std::string &Value) {
++    for (auto &Var : ExtraEnv)
++      if (Var.first == Name) {
++        Var.second = Value;
++        return;
++      }
++    ExtraEnv.push_back({Name, Value});
++  }
++
 +  // bolero: the test binary reads libFuzzer flags from
 +  // BOLERO_LIBFUZZER_ARGS. Reserve argv for libtest arguments.
 +
@@ -38,7 +63,7 @@ diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
 +
 +  // Environment overrides for the child process.
 +  std::vector<std::pair<std::string, std::string>> programEnvironment() const {
-+    std::vector<std::pair<std::string, std::string>> Env;
++    std::vector<std::pair<std::string, std::string>> Env(ExtraEnv);
 +    if (const char *TestName = harnessedTestName()) {
 +      Env.push_back({"BOLERO_LIBTEST_HARNESS", "1"});
 +      Env.push_back({"BOLERO_TEST_NAME", TestName});
@@ -112,10 +137,78 @@ diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
    Command(Command &&Other) = delete;
    Command &operator=(Command &&Other) = delete;
  
+@@ -171,6 +250,9 @@ private:
+ 
+   // If not empty, stdout is redirected to the named file.
+   std::string OutputFile;
++
++  // bolero: variables for the relaunched program only.
++  std::vector<std::pair<std::string, std::string>> ExtraEnv;
+ };
+ 
+ } // namespace fuzzer
 diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
 --- libfuzzer/FuzzerDriver.cpp
 +++ b/libfuzzer/FuzzerDriver.cpp
-@@ -687,6 +687,9 @@ int FuzzerDriver(int *argc, char ***argv
+@@ -240,8 +240,9 @@ static void WorkerThread(const Command &
+       std::string CommandLine = Cmd.toString();
+       Printf("%s\n", CommandLine.c_str());
+     }
++    BoleroEntry Entry(&Cmd);
+     int ExitCode = ExecuteCommand(Cmd);
+-    if (ExitCode != 0)
++    if (!Entry.entered() || ExitCode != 0)
+       *HasErrors = true;
+     std::lock_guard<std::mutex> Lock(Mu);
+     Printf("================== Job %u exited with exit code %d ============\n",
+@@ -387,8 +388,12 @@ int CleanseCrashInput(const std::vector<
+       for (auto NewByte : ReplacementBytes) {
+         U[Idx] = NewByte;
+         WriteToFile(U, TmpFilePath);
++        BoleroEntry Entry(&Cmd);
+         auto ExitCode = ExecuteCommand(Cmd);
+         RemoveFile(TmpFilePath);
++        // bolero: A startup failure cannot confirm an input crash.
++        if (!Entry.entered())
++          exit(1);
+         if (!ExitCode) {
+           U[Idx] = OriginalByte;
+         } else {
+@@ -436,7 +441,13 @@ int MinimizeCrashInput(const std::vector
+ 
+     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
+     std::string CmdOutput;
++    BoleroEntry Entry(&Cmd);
+     bool Success = ExecuteCommand(Cmd, &CmdOutput);
++    // bolero: A startup failure cannot confirm an input crash.
++    if (!Entry.entered()) {
++      Printf("%s", CmdOutput.c_str());
++      exit(1);
++    }
+     if (Success) {
+       Printf("ERROR: the input %s did not crash\n", CurrentFilePath.c_str());
+       exit(1);
+@@ -456,8 +467,11 @@ int MinimizeCrashInput(const std::vector
+     Cmd.addFlag("exact_artifact_path", ArtifactPath);
+     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
+     CmdOutput.clear();
++    BoleroEntry InternalEntry(&Cmd);
+     Success = ExecuteCommand(Cmd, &CmdOutput);
+     Printf("%s", CmdOutput.c_str());
++    if (!InternalEntry.entered())
++      exit(1);
+     if (Success) {
+       if (Flags.exact_artifact_path) {
+         CurrentFilePath = Flags.exact_artifact_path;
+@@ -642,6 +656,7 @@ ReadCorpora(const std::vector<std::strin
+ int FuzzerDriver(int *argc, char ***argv, UserCallback Callback) {
+   using namespace fuzzer;
+   assert(argc && argv && "Argument pointers cannot be nullptr");
++  BoleroConfirmEntry();
+   std::string Argv0((*argv)[0]);
+   EF = new ExternalFunctions();
+   if (EF->LLVMFuzzerInitialize)
+@@ -687,6 +702,9 @@ int FuzzerDriver(int *argc, char ***argv
    Options.IgnoreOOMs = Flags.ignore_ooms;
    Options.IgnoreCrashes = Flags.ignore_crashes;
    Options.MaxTotalTimeSec = Flags.max_total_time;
@@ -142,6 +235,44 @@ diff -ruNp libfuzzer/FuzzerFlags.def b/libfuzzer/FuzzerFlags.def
  FUZZER_FLAG_INT(help, 0, "Print help.")
  FUZZER_FLAG_INT(fork, 0, "Experimental mode where fuzzing happens "
                  "in a subprocess")
+diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
+--- libfuzzer/FuzzerFork.cpp
++++ b/libfuzzer/FuzzerFork.cpp
+@@ -75,6 +75,7 @@ struct FuzzJob {
+ 
+   // Fuzzing Outputs.
+   int ExitCode;
++  bool Entered = false;
+ 
+   ~FuzzJob() {
+     RemoveFile(CFPath);
+@@ -303,7 +304,9 @@ struct JobQueue {
+ void WorkerThread(JobQueue *FuzzQ, JobQueue *MergeQ) {
+   while (auto Job = FuzzQ->Pop()) {
+     // Printf("WorkerThread: job %p\n", Job);
++    BoleroEntry Entry(&Job->Cmd);
+     Job->ExitCode = ExecuteCommand(Job->Cmd);
++    Job->Entered = Entry.entered();
+     MergeQ->Push(Job);
+   }
+ }
+@@ -392,6 +395,16 @@ void FuzzWithFork(Random &Rand, const Fu
+       break;
+     }
+     Fuzzer::MaybeExitGracefully();
++    // bolero: A worker that never entered libFuzzer failed to start.
++    // Treat that as fatal even when -ignore_crashes is set.
++    if (!Job->Entered) {
++      Printf("INFO: log from the inner process:\n%s",
++             FileToString(Job->LogPath).c_str());
++      if (!ExitCode)
++        ExitCode = 1;
++      StopJobs();
++      break;
++    }
+ 
+     Env.RunOneMergeJob(Job.get());
+ 
 diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
@@ -323,6 +454,44 @@ diff -ruNp libfuzzer/FuzzerOptions.h b/libfuzzer/FuzzerOptions.h
    int RssLimitMb = 0;
    int MallocLimitMb = 0;
    bool DoCrossOver = true;
+diff -ruNp libfuzzer/FuzzerUtil.h b/libfuzzer/FuzzerUtil.h
+--- libfuzzer/FuzzerUtil.h
++++ b/libfuzzer/FuzzerUtil.h
+@@ -59,6 +59,34 @@ size_t GetPeakRSSMb();
+ int ExecuteCommand(const Command &Cmd);
+ bool ExecuteCommand(const Command &Cmd, std::string *CmdOutput);
+ 
++// bolero: A test can exit successfully before reaching libFuzzer.
++// Create a BoleroEntry before launching a worker and call entered() after
++// it exits. On POSIX, the driver writes one byte to an inherited pipe.
++// Waiting for EOF could block if a descendant still holds the pipe open.
++#if LIBFUZZER_POSIX
++class BoleroEntry {
++public:
++  explicit BoleroEntry(Command *Cmd);
++  ~BoleroEntry();
++  BoleroEntry(const BoleroEntry &) = delete;
++  BoleroEntry &operator=(const BoleroEntry &) = delete;
++  // Log an error and return false if the worker never confirmed entry.
++  bool entered() const;
++
++private:
++  int Fds[2];
++};
++// Called by the child on entry to the libFuzzer driver.
++void BoleroConfirmEntry();
++#else
++class BoleroEntry {
++public:
++  explicit BoleroEntry(Command *) {}
++  bool entered() const { return true; }
++};
++inline void BoleroConfirmEntry() {}
++#endif
++
+ // Fuchsia does not have popen/pclose.
+ FILE *OpenProcessPipe(const char *Command, const char *Mode);
+ int CloseProcessPipe(FILE *F);
 diff -ruNp libfuzzer/FuzzerUtilLinux.cpp b/libfuzzer/FuzzerUtilLinux.cpp
 --- libfuzzer/FuzzerUtilLinux.cpp
 +++ b/libfuzzer/FuzzerUtilLinux.cpp
@@ -468,3 +637,89 @@ diff -ruNp libfuzzer/FuzzerUtilLinux.cpp b/libfuzzer/FuzzerUtilLinux.cpp
  }
  
  void DiscardOutput(int Fd) {
+diff -ruNp libfuzzer/FuzzerUtilPosix.cpp b/libfuzzer/FuzzerUtilPosix.cpp
+--- libfuzzer/FuzzerUtilPosix.cpp
++++ b/libfuzzer/FuzzerUtilPosix.cpp
+@@ -9,6 +9,7 @@
+ //===----------------------------------------------------------------------===//
+ #include "FuzzerPlatform.h"
+ #if LIBFUZZER_POSIX
++#include "FuzzerCommand.h"
+ #include "FuzzerIO.h"
+ #include "FuzzerInternal.h"
+ #include "FuzzerTracePC.h"
+@@ -16,11 +17,13 @@
+ #include <chrono>
+ #include <cstring>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <iomanip>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -103,6 +106,60 @@ bool ExecuteCommand(const Command &Cmd,
+   return pclose(Pipe) == 0;
+ }
+ 
++// Pass the inode with the descriptor so the child can detect a descriptor
++// that was closed and reused before libFuzzer started.
++static const char *const kBoleroEntryVar = "__BOLERO_LIBFUZZER_ENTRY";
++
++BoleroEntry::BoleroEntry(Command *Cmd) {
++  struct stat St;
++  if (pipe(Fds)) {
++    Printf("ERROR: bolero: could not create a pipe: %s\n", strerror(errno));
++    exit(1);
++  }
++  fcntl(Fds[0], F_SETFD, FD_CLOEXEC);
++  fcntl(Fds[0], F_SETFL, O_NONBLOCK);
++  fstat(Fds[1], &St);
++  Cmd->setVariable(kBoleroEntryVar,
++                   std::to_string(Fds[1]) + ":" +
++                       std::to_string((unsigned long long)St.st_ino));
++}
++
++BoleroEntry::~BoleroEntry() {
++  close(Fds[0]);
++  close(Fds[1]);
++}
++
++bool BoleroEntry::entered() const {
++  char Byte;
++  ssize_t N;
++  do
++    N = read(Fds[0], &Byte, 1);
++  while (N < 0 && errno == EINTR);
++  if (N != 1)
++    Printf("ERROR: bolero: this binary was started again, but did not get to "
++           "the fuzz target\n");
++  return N == 1;
++}
++
++void BoleroConfirmEntry() {
++  const char *Var = getenv(kBoleroEntryVar);
++  if (!Var)
++    return;
++  int Fd;
++  unsigned long long Inode;
++  struct stat St;
++  if (sscanf(Var, "%d:%llu", &Fd, &Inode) == 2 && !fstat(Fd, &St) &&
++      S_ISFIFO(St.st_mode) && (unsigned long long)St.st_ino == Inode) {
++    ssize_t N;
++    do
++      N = write(Fd, "", 1);
++    while (N < 0 && errno == EINTR);
++    close(Fd);
++  }
++  // Prevent descendants from confirming entry on behalf of this worker.
++  unsetenv(kBoleroEntryVar);
++}
++
+ void SetTimer(int Seconds) {
+   struct itimerval T {
+     {Seconds, 0}, { Seconds, 0 }

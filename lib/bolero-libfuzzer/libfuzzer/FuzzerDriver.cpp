@@ -240,8 +240,9 @@ static void WorkerThread(const Command &BaseCmd, std::atomic<unsigned> *Counter,
       std::string CommandLine = Cmd.toString();
       Printf("%s\n", CommandLine.c_str());
     }
+    BoleroEntry Entry(&Cmd);
     int ExitCode = ExecuteCommand(Cmd);
-    if (ExitCode != 0)
+    if (!Entry.entered() || ExitCode != 0)
       *HasErrors = true;
     std::lock_guard<std::mutex> Lock(Mu);
     Printf("================== Job %u exited with exit code %d ============\n",
@@ -387,8 +388,12 @@ int CleanseCrashInput(const std::vector<std::string> &Args,
       for (auto NewByte : ReplacementBytes) {
         U[Idx] = NewByte;
         WriteToFile(U, TmpFilePath);
+        BoleroEntry Entry(&Cmd);
         auto ExitCode = ExecuteCommand(Cmd);
         RemoveFile(TmpFilePath);
+        // bolero: A startup failure cannot confirm an input crash.
+        if (!Entry.entered())
+          exit(1);
         if (!ExitCode) {
           U[Idx] = OriginalByte;
         } else {
@@ -436,7 +441,13 @@ int MinimizeCrashInput(const std::vector<std::string> &Args,
 
     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
     std::string CmdOutput;
+    BoleroEntry Entry(&Cmd);
     bool Success = ExecuteCommand(Cmd, &CmdOutput);
+    // bolero: A startup failure cannot confirm an input crash.
+    if (!Entry.entered()) {
+      Printf("%s", CmdOutput.c_str());
+      exit(1);
+    }
     if (Success) {
       Printf("ERROR: the input %s did not crash\n", CurrentFilePath.c_str());
       exit(1);
@@ -456,8 +467,11 @@ int MinimizeCrashInput(const std::vector<std::string> &Args,
     Cmd.addFlag("exact_artifact_path", ArtifactPath);
     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
     CmdOutput.clear();
+    BoleroEntry InternalEntry(&Cmd);
     Success = ExecuteCommand(Cmd, &CmdOutput);
     Printf("%s", CmdOutput.c_str());
+    if (!InternalEntry.entered())
+      exit(1);
     if (Success) {
       if (Flags.exact_artifact_path) {
         CurrentFilePath = Flags.exact_artifact_path;
@@ -642,6 +656,7 @@ ReadCorpora(const std::vector<std::string> &CorpusDirs,
 int FuzzerDriver(int *argc, char ***argv, UserCallback Callback) {
   using namespace fuzzer;
   assert(argc && argv && "Argument pointers cannot be nullptr");
+  BoleroConfirmEntry();
   std::string Argv0((*argv)[0]);
   EF = new ExternalFunctions();
   if (EF->LLVMFuzzerInitialize)

@@ -59,6 +59,34 @@ size_t GetPeakRSSMb();
 int ExecuteCommand(const Command &Cmd);
 bool ExecuteCommand(const Command &Cmd, std::string *CmdOutput);
 
+// bolero: A test can exit successfully before reaching libFuzzer.
+// Create a BoleroEntry before launching a worker and call entered() after
+// it exits. On POSIX, the driver writes one byte to an inherited pipe.
+// Waiting for EOF could block if a descendant still holds the pipe open.
+#if LIBFUZZER_POSIX
+class BoleroEntry {
+public:
+  explicit BoleroEntry(Command *Cmd);
+  ~BoleroEntry();
+  BoleroEntry(const BoleroEntry &) = delete;
+  BoleroEntry &operator=(const BoleroEntry &) = delete;
+  // Log an error and return false if the worker never confirmed entry.
+  bool entered() const;
+
+private:
+  int Fds[2];
+};
+// Called by the child on entry to the libFuzzer driver.
+void BoleroConfirmEntry();
+#else
+class BoleroEntry {
+public:
+  explicit BoleroEntry(Command *) {}
+  bool entered() const { return true; }
+};
+inline void BoleroConfirmEntry() {}
+#endif
+
 // Fuchsia does not have popen/pclose.
 FILE *OpenProcessPipe(const char *Command, const char *Mode);
 int CloseProcessPipe(FILE *F);
