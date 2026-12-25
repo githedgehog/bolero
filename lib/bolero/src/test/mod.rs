@@ -523,7 +523,7 @@ impl TestEngine {
         self.run_tests(test, testfn, false)
     }
 
-    fn run_tests<S, T>(mut self, mut state: S, mut testfn: T, shrink_enabled: bool)
+    fn run_tests<S, T>(mut self, state: S, testfn: T, shrink_enabled: bool)
     where
         T: FnMut(&mut S, &input::Test) -> Result<bool, String>,
     {
@@ -534,7 +534,18 @@ impl TestEngine {
         }
 
         let tests = self.tests();
+        self.run_inputs(tests, state, testfn, shrink_enabled)
+    }
 
+    fn run_inputs<S, T>(
+        &self,
+        tests: impl Iterator<Item = NamedTest>,
+        mut state: S,
+        mut testfn: T,
+        shrink_enabled: bool,
+    ) where
+        T: FnMut(&mut S, &input::Test) -> Result<bool, String>,
+    {
         let start_time = std::time::Instant::now();
         let test_time = if cfg!(fuzzing_random) {
             self.rng_cfg.test_time
@@ -567,7 +578,10 @@ impl TestEngine {
         // does not count against the limit the generated inputs run to.
         let mut untimed_spent = Duration::ZERO;
 
-        for (iteration, input) in tests.enumerate() {
+        // Counts the inputs that ran, not those skipped.
+        let mut iteration = 0;
+
+        for input in tests {
             let elapsed = start_time.elapsed().saturating_sub(untimed_spent);
             match time_check(input.timing, elapsed, test_time) {
                 TimeCheck::Run => {}
@@ -595,9 +609,10 @@ impl TestEngine {
                         bolero_engine::TestInput::new(None, Some(f.path.clone()))
                     }
                 };
-                ctx.iteration = iteration as u64;
+                ctx.iteration = iteration;
                 ctx.run_phase = bolero_engine::RunPhase::Normal;
             });
+            iteration += 1;
 
             let input_start = std::time::Instant::now();
             let result = testfn(&mut state, &input.data);
@@ -856,6 +871,65 @@ mod corpus_dirs_tests {
         assert_eq!(time_check(Timing::Limited, at(11), limit), TimeCheck::Stop);
         assert_eq!(time_check(Timing::Untimed, at(11), limit), TimeCheck::Run);
         assert_eq!(time_check(Timing::FirstHalf, at(11), None), TimeCheck::Run);
+    }
+
+    /// Returns the name and iteration number of each input that ran.
+    /// Generated inputs use the name `generated`. The test sleeps for 510 ms
+    /// on inputs named `slow`.
+    fn run(limit: Duration, tests: impl Iterator<Item = NamedTest>) -> Vec<(String, u64)> {
+        let mut engine = TestEngine::new(TargetLocation {
+            package_name: "bolero",
+            manifest_dir: "",
+            module_path: "bolero",
+            file: "",
+            line: 0,
+            item_path: "",
+            test_name: Some("run".into()),
+        });
+        // Set the limit directly to override any environment configuration.
+        engine.rng_cfg.test_time = Some(limit);
+        let mut ran = vec![];
+        engine.run_inputs(
+            tests,
+            &mut ran,
+            |ran, input| {
+                let name = match input {
+                    input::Test::File(file) => file.path.display().to_string(),
+                    input::Test::Rng(_) => "generated".into(),
+                };
+                if name == "slow" {
+                    std::thread::sleep(Duration::from_millis(510));
+                }
+                let iteration = bolero_engine::test_context::current_context()
+                    .unwrap()
+                    .iteration;
+                ran.push((name, iteration));
+                Ok(true)
+            },
+            false,
+        );
+        // Restore panic reporting so assertion failures are visible.
+        bolero_engine::panic::forward_panic(true);
+        ran
+    }
+
+    fn file(name: &str, timing: Timing) -> NamedTest {
+        NamedTest {
+            name: name.into(),
+            data: input::Test::File(input::FileTest { path: name.into() }),
+            timing,
+        }
+    }
+
+    #[test]
+    fn a_skipped_file_is_not_an_iteration() {
+        let tests = [
+            file("slow", Timing::Limited),
+            file("skipped", Timing::FirstHalf),
+            file("last", Timing::Untimed),
+        ];
+        let ran = run(Duration::from_secs(1), tests.into_iter());
+        assert_eq!(ran, [("slow".into(), 0), ("last".into(), 1)]);
     }
 
     #[test]
