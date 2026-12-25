@@ -26,11 +26,13 @@ pub struct FileTest {
 }
 
 impl FileTest {
-    pub fn read_into(&self, input: &mut Vec<u8>) {
+    /// Appends the file contents to `input`. On failure, the error message
+    /// includes the file path and the underlying I/O error.
+    pub fn read_into(&self, input: &mut Vec<u8>) -> Result<(), String> {
         std::fs::File::open(&self.path)
-            .unwrap()
-            .read_to_end(input)
-            .unwrap();
+            .and_then(|mut file| file.read_to_end(input))
+            .map(|_| ())
+            .map_err(|error| format!("could not read the input {}: {error}", self.path.display()))
     }
 }
 
