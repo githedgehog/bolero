@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 #include "FuzzerPlatform.h"
 #if LIBFUZZER_POSIX
+#include "FuzzerCommand.h"
 #include "FuzzerIO.h"
 #include "FuzzerInternal.h"
 #include "FuzzerTracePC.h"
@@ -16,11 +17,13 @@
 #include <chrono>
 #include <cstring>
 #include <errno.h>
+#include <fcntl.h>
 #include <iomanip>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -101,6 +104,60 @@ bool ExecuteCommand(const Command &Cmd, std::string *CmdOutput) {
       CmdOutput->append(TmpBuffer);
   }
   return pclose(Pipe) == 0;
+}
+
+// Pass the inode with the descriptor so the child can detect a descriptor
+// that was closed and reused before libFuzzer started.
+static const char *const kBoleroEntryVar = "__BOLERO_LIBFUZZER_ENTRY";
+
+BoleroEntry::BoleroEntry(Command *Cmd) {
+  struct stat St;
+  if (pipe(Fds)) {
+    Printf("ERROR: bolero: could not create a pipe: %s\n", strerror(errno));
+    exit(1);
+  }
+  fcntl(Fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(Fds[0], F_SETFL, O_NONBLOCK);
+  fstat(Fds[1], &St);
+  Cmd->setVariable(kBoleroEntryVar,
+                   std::to_string(Fds[1]) + ":" +
+                       std::to_string((unsigned long long)St.st_ino));
+}
+
+BoleroEntry::~BoleroEntry() {
+  close(Fds[0]);
+  close(Fds[1]);
+}
+
+bool BoleroEntry::entered() const {
+  char Byte;
+  ssize_t N;
+  do
+    N = read(Fds[0], &Byte, 1);
+  while (N < 0 && errno == EINTR);
+  if (N != 1)
+    Printf("ERROR: bolero: this binary was started again, but did not get to "
+           "the fuzz target\n");
+  return N == 1;
+}
+
+void BoleroConfirmEntry() {
+  const char *Var = getenv(kBoleroEntryVar);
+  if (!Var)
+    return;
+  int Fd;
+  unsigned long long Inode;
+  struct stat St;
+  if (sscanf(Var, "%d:%llu", &Fd, &Inode) == 2 && !fstat(Fd, &St) &&
+      S_ISFIFO(St.st_mode) && (unsigned long long)St.st_ino == Inode) {
+    ssize_t N;
+    do
+      N = write(Fd, "", 1);
+    while (N < 0 && errno == EINTR);
+    close(Fd);
+  }
+  // Prevent descendants from confirming entry on behalf of this worker.
+  unsetenv(kBoleroEntryVar);
 }
 
 void SetTimer(int Seconds) {

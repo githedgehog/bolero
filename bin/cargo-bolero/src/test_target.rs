@@ -58,25 +58,29 @@ impl TestTarget {
         Ok(target)
     }
 
-    pub fn workdir(&self) -> PathBuf {
-        PathBuf::from(&self.work_dir)
+    /// Require a work directory for filesystem operations. An empty path
+    /// from a standalone binary would resolve to the current directory.
+    pub fn workdir(&self) -> Result<PathBuf> {
+        if self.work_dir.is_empty() {
+            return Err(anyhow!(
+                "could not find the sources of {}, and so its directory",
+                self.test_name
+            ));
+        }
+        Ok(PathBuf::from(&self.work_dir))
     }
 
-    pub fn default_corpus_dir(&self) -> PathBuf {
-        let mut workdir = self.workdir();
-        workdir.push("corpus");
-        workdir
+    pub fn default_corpus_dir(&self) -> Result<PathBuf> {
+        Ok(self.workdir()?.join("corpus"))
     }
 
     pub fn temp_dir(&self) -> Result<tempfile::TempDir> {
-        let dir = tempfile::tempdir_in(self.workdir())?;
+        let dir = tempfile::tempdir_in(self.workdir()?)?;
         Ok(dir)
     }
 
-    pub fn default_crashes_dir(&self) -> PathBuf {
-        let mut workdir = self.workdir();
-        workdir.push("crashes");
-        workdir
+    pub fn default_crashes_dir(&self) -> Result<PathBuf> {
+        Ok(self.workdir()?.join("crashes"))
     }
 
     pub fn command(&self) -> Command {

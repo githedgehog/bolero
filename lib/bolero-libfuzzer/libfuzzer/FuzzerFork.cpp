@@ -75,6 +75,7 @@ struct FuzzJob {
 
   // Fuzzing Outputs.
   int ExitCode;
+  bool Entered = false;
 
   ~FuzzJob() {
     RemoveFile(CFPath);
@@ -196,7 +197,8 @@ struct GlobalEnv {
     return Job;
   }
 
-  void RunOneMergeJob(FuzzJob *Job) {
+  // bolero: returns whether the merge was complete.
+  bool RunOneMergeJob(FuzzJob *Job) {
     auto Stats = ParseFinalStatsFromLog(Job->LogPath);
     NumRuns += Stats.number_of_executed_units;
 
@@ -226,19 +228,32 @@ struct GlobalEnv {
            Stats.average_exec_per_sec, NumOOMs, NumTimeouts, NumCrashes,
            secondsSinceProcessStartUp(), Job->JobId, Job->DftTimeInSeconds);
 
-    if (MergeCandidates.empty()) return;
+    if (MergeCandidates.empty()) return true;
 
     std::vector<std::string> FilesToAdd;
     std::set<uint32_t> NewFeatures, NewCov;
     bool IsSetCoverMerge =
         !Job->Cmd.getFlagValue("set_cover_merge").compare("1");
-    CrashResistantMerge(Args, {}, MergeCandidates, &FilesToAdd, Features,
-                        &NewFeatures, Cov, &NewCov, Job->CFPath, false,
-                        IsSetCoverMerge);
+    bool Complete = CrashResistantMerge(
+        Args, {}, MergeCandidates, &FilesToAdd, Features, &NewFeatures, Cov,
+        &NewCov, Job->CFPath, false, IsSetCoverMerge);
+    // bolero: Cleanup deletes the job directory. If selection failed,
+    // try to save every candidate before cleanup.
+    if (!Complete) {
+      FilesToAdd.clear();
+      for (auto &F : MergeCandidates)
+        FilesToAdd.push_back(F.File);
+    }
     for (auto &Path : FilesToAdd) {
       auto U = FileToVector(Path);
       auto NewPath = DirPlusFile(MainCorpusDir, Hash(U));
       WriteToFile(U, NewPath);
+      if (FileToVector(NewPath, 0, /*ExitOnError=*/false) != U) {
+        Printf("ERROR: bolero: could not write %s\n", NewPath.c_str());
+        RemoveFile(NewPath);
+        Complete = false;
+        continue;
+      }
       if (Group) { // Insert the queue according to the size of the seed.
         size_t UnitSize = U.size();
         auto Idx =
@@ -257,6 +272,7 @@ struct GlobalEnv {
         if (TPC.PcIsFuncEntry(TE))
           PrintPC("  NEW_FUNC: %p %F %L\n", "",
                   TPC.GetNextInstructionPc(TE->PC));
+    return Complete;
   }
 
   void CollectDFT(const std::string &InputPath) {
@@ -303,7 +319,9 @@ struct JobQueue {
 void WorkerThread(JobQueue *FuzzQ, JobQueue *MergeQ) {
   while (auto Job = FuzzQ->Pop()) {
     // Printf("WorkerThread: job %p\n", Job);
+    BoleroEntry Entry(&Job->Cmd);
     Job->ExitCode = ExecuteCommand(Job->Cmd);
+    Job->Entered = Entry.entered();
     MergeQ->Push(Job);
   }
 }
@@ -345,11 +363,14 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
   } else {
     auto CFPath = DirPlusFile(Env.TempDir, "merge.txt");
     std::set<uint32_t> NewFeatures, NewCov;
-    CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
-                        &NewFeatures, Env.Cov, &NewCov, CFPath,
-                        /*Verbose=*/false, /*IsSetCoverMerge=*/false);
+    if (!CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
+                             &NewFeatures, Env.Cov, &NewCov, CFPath,
+                             /*Verbose=*/false, /*IsSetCoverMerge=*/false)) {
+      RmDirRecursive(Env.TempDir);
+      exit(1);
+    }
     Env.Features.insert(NewFeatures.begin(), NewFeatures.end());
-    Env.Cov.insert(NewFeatures.begin(), NewFeatures.end());
+    Env.Cov.insert(NewCov.begin(), NewCov.end());
     RemoveFile(CFPath);
   }
 
@@ -392,8 +413,18 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
       break;
     }
     Fuzzer::MaybeExitGracefully();
+    // bolero: A worker that never entered libFuzzer failed to start.
+    // Treat that as fatal even when -ignore_crashes is set.
+    if (!Job->Entered) {
+      Printf("INFO: log from the inner process:\n%s",
+             FileToString(Job->LogPath).c_str());
+      if (!ExitCode)
+        ExitCode = 1;
+      StopJobs();
+      break;
+    }
 
-    Env.RunOneMergeJob(Job.get());
+    bool Merged = Env.RunOneMergeJob(Job.get());
 
     // merge the corpus .
     JobExecuted++;
@@ -408,9 +439,10 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
       std::set<uint32_t> TmpFeatures, TmpCov;
       Env.Files.clear();
       Env.FilesSizes.clear();
-      CrashResistantMerge(Env.Args, {}, CurrentSeedFiles, &Env.Files,
-                          TmpFeatures, &TmpNewFeatures, TmpCov, &TmpNewCov,
-                          CFPath, /*Verbose=*/false, /*IsSetCoverMerge=*/false);
+      Merged &= CrashResistantMerge(
+          Env.Args, {}, CurrentSeedFiles, &Env.Files, TmpFeatures,
+          &TmpNewFeatures, TmpCov, &TmpNewCov, CFPath, /*Verbose=*/false,
+          /*IsSetCoverMerge=*/false);
       for (auto &path : Env.Files)
         Env.FilesSizes.push_back(FileSize(path));
       RemoveFile(CFPath);
@@ -434,14 +466,18 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
     else
       Env.NumCorpuses = 80;
 
-    // Continue if our crash is one of the ignored ones.
-    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode)
+    // bolero: Clear ignored failures so the last one cannot set the
+    // parent's exit status.
+    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode) {
       Env.NumTimeouts++;
-    else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode)
+      ExitCode = 0;
+    } else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode) {
       Env.NumOOMs++;
-    else if (ExitCode != 0) {
+      ExitCode = 0;
+    } else if (ExitCode != 0) {
       Env.NumCrashes++;
       if (Options.IgnoreCrashes) {
+        ExitCode = 0;
         std::ifstream In(Job->LogPath);
         std::string Line;
         while (std::getline(In, Line, '\n'))
@@ -455,6 +491,14 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
         StopJobs();
         break;
       }
+    }
+
+    // bolero: Stop on merge failure even when worker crashes are ignored.
+    if (!Merged) {
+      if (!ExitCode)
+        ExitCode = 1;
+      StopJobs();
+      break;
     }
 
     // Stop if we are over the time budget.
@@ -481,11 +525,28 @@ void FuzzWithFork(Random &Rand, const FuzzingOptions &Options,
   for (auto &T : Threads)
     T.join();
 
+  // bolero: Workers can finish after the budget expires. Preserve any
+  // earlier failure. Otherwise propagate the first unignored failure.
+  for (; !MergeQ.Qu.empty(); MergeQ.Qu.pop()) {
+    std::unique_ptr<FuzzJob> Job(MergeQ.Qu.front());
+    if (!Job || ExitCode != 0)
+      continue;
+    bool Ignored =
+        Job->ExitCode != Options.InterruptExitCode &&
+        (Options.IgnoreCrashes ||
+         (Options.IgnoreTimeouts && Job->ExitCode == Options.TimeoutExitCode) ||
+         (Options.IgnoreOOMs && Job->ExitCode == Options.OOMExitCode));
+    if (Job->Entered && (Job->ExitCode == 0 || Ignored))
+      continue;
+    Printf("INFO: log from the inner process:\n%s",
+           FileToString(Job->LogPath).c_str());
+    ExitCode = Job->ExitCode ? Job->ExitCode : 1;
+  }
+
   // The workers have terminated. Don't try to remove the directory before they
   // terminate to avoid a race condition preventing cleanup on Windows.
   RmDirRecursive(Env.TempDir);
 
-  // Use the exit code from the last child process.
   Printf("INFO: exiting: %d time: %zds\n", ExitCode,
          Env.secondsSinceProcessStartUp());
   exit(ExitCode);

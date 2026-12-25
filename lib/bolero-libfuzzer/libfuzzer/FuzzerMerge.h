@@ -78,7 +78,9 @@ struct Merger {
   std::set<uint32_t> AllFeatures() const;
 };
 
-void CrashResistantMerge(const std::vector<std::string> &Args,
+// bolero: Return true if the control file accounts for every input.
+// On failure, NewFiles may contain only a subset of the required files.
+bool CrashResistantMerge(const std::vector<std::string> &Args,
                          const std::vector<SizedFile> &OldCorpus,
                          const std::vector<SizedFile> &NewCorpus,
                          std::vector<std::string> *NewFiles,

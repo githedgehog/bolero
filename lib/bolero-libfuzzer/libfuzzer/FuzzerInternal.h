@@ -16,6 +16,7 @@
 #include "FuzzerExtFunctions.h"
 #include "FuzzerInterface.h"
 #include "FuzzerOptions.h"
+#include "FuzzerPlatform.h"
 #include "FuzzerSHA1.h"
 #include "FuzzerValueBitMap.h"
 #include <algorithm>
@@ -24,6 +25,9 @@
 #include <climits>
 #include <cstdlib>
 #include <string.h>
+#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
+#include <pthread.h>
+#endif
 
 namespace fuzzer {
 
@@ -89,6 +93,9 @@ public:
   void HandleMalloc(size_t Size);
   static void MaybeExitGracefully();
   std::string WriteToOutputCorpus(const Unit &U);
+  void BoleroCheckpoint();
+  void BoleroInputFailed();
+  void BoleroStartClock();
 
 private:
   void AlarmCallback();
@@ -106,6 +113,8 @@ private:
   void PrintStatusForNewUnit(const Unit &U, const char *Text);
   void CheckExitOnSrcPosOrItem();
   void NotifyBoleroObserver(int Event);
+  void BoleroPulse();
+  void BoleroProgress(int Event);
   bool BoleroPlateaued() const;
 
   static void StaticDeathCallback();
@@ -129,6 +138,20 @@ private:
   size_t BoleroLastEdgeRun = 0;
   size_t BoleroLastEdges = 0;
   bool BoleroStoppedOnPlateau = false;
+  // bolero: Absolute deadline in milliseconds on UnitStartTime's clock.
+  // Zero disables forwarding. The alarm may arrive on another thread.
+  std::atomic<int64_t> BoleroUnitDeadline{0};
+  // bolero: Preserve a test failure if shrinking or reporting hangs.
+  std::atomic<bool> BoleroUnitFailed{false};
+#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
+  // bolero: the thread that made this Fuzzer, and runs the target.
+  pthread_t BoleroFuzzingThread = pthread_self();
+#endif
+  // bolero: Earliest time for the next periodic checkpoint.
+  std::chrono::steady_clock::time_point BoleroNextPulse;
+  // bolero: Restrict failure checkpoints to fuzzing runs. Standalone replay
+  // and merge also execute the target and must preserve any previous report.
+  bool BoleroLooping = false;
 
   bool HasMoreMallocsThanFrees = false;
   size_t NumberOfLeakDetectionAttempts = 0;

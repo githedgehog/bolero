@@ -1,39 +1,104 @@
 diff -ruNp libfuzzer/FuzzerCommand.h b/libfuzzer/FuzzerCommand.h
-index f653fe3..678573e 100644
 --- libfuzzer/FuzzerCommand.h
 +++ b/libfuzzer/FuzzerCommand.h
-@@ -139,16 +139,35 @@ public:
-   // be the equivalent command line.
+@@ -14,8 +14,10 @@
+ 
+ #include "FuzzerDefs.h"
+ #include "FuzzerIO.h"
++#include "FuzzerPlatform.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+@@ -38,12 +40,13 @@ public:
+ 
+   explicit Command(const Command &Other)
+       : Args(Other.Args), CombinedOutAndErr(Other.CombinedOutAndErr),
+-        OutputFile(Other.OutputFile) {}
++        OutputFile(Other.OutputFile), ExtraEnv(Other.ExtraEnv) {}
+ 
+   Command &operator=(const Command &Other) {
+     Args = Other.Args;
+     CombinedOutAndErr = Other.CombinedOutAndErr;
+     OutputFile = Other.OutputFile;
++    ExtraEnv = Other.ExtraEnv;
+     return *this;
+   }
+ 
+@@ -135,23 +138,99 @@ public:
+   // Sets whether to redirect the command's stderr to its stdout.
+   void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
+ 
+-  // Returns a string representation of the command.  On many systems this will
+-  // be the equivalent command line.
++  // bolero: sets a variable for the relaunched program only.
++  void setVariable(const std::string &Name, const std::string &Value) {
++    for (auto &Var : ExtraEnv)
++      if (Var.first == Name) {
++        Var.second = Value;
++        return;
++      }
++    ExtraEnv.push_back({Name, Value});
++  }
++
++  // bolero: the test binary reads libFuzzer flags from
++  // BOLERO_LIBFUZZER_ARGS. Reserve argv for libtest arguments.
++
++  // Pass --include-ignored with --exact so explicitly selected ignored
++  // tests also run in the child.
++  std::vector<std::string> programArguments() const {
++    std::vector<std::string> Argv;
++    if (Args.empty())
++      return Argv;
++    Argv.push_back(Args[0]);
++    if (const char *TestName = harnessedTestName()) {
++      Argv.insert(Argv.end(), {TestName, "--exact", "--include-ignored",
++                               "--nocapture", "--quiet", "--test-threads",
++                               "1"});
++    }
++    return Argv;
++  }
++
++  // Environment overrides for the child process.
++  std::vector<std::pair<std::string, std::string>> programEnvironment() const {
++    std::vector<std::pair<std::string, std::string>> Env(ExtraEnv);
++    if (const char *TestName = harnessedTestName()) {
++      Env.push_back({"BOLERO_LIBTEST_HARNESS", "1"});
++      Env.push_back({"BOLERO_TEST_NAME", TestName});
++    }
++    // If any argument contains a space, prefix every argument with an
++    // ASCII unit separator so the child can reconstruct the boundaries.
++    bool Spaces = false;
++    for (size_t i = 1; i < Args.size(); ++i)
++      Spaces |= Args[i].find(' ') != std::string::npos;
++    std::string Flags;
++    for (size_t i = 1; i < Args.size(); ++i) {
++      if (Spaces)
++        Flags += "\x1f";
++      else if (i > 1)
++        Flags += " ";
++      Flags += Args[i];
++    }
++    Env.push_back({"BOLERO_LIBFUZZER_ARGS", Flags});
++    return Env;
++  }
++
++  // Render the command for logging and shell execution. On Linux only
++  // -minimize_crash uses the shell, via popen.
    std::string toString() const {
      std::stringstream SS;
 -    for (auto arg : getArguments())
 -      SS << arg << " ";
-+    auto test_name = std::getenv("BOLERO_TEST_NAME");
-+    auto libtest_harness = std::getenv("BOLERO_LIBTEST_HARNESS");
-+    auto args = getArguments();
-+
 +    SS << "env";
-+
-+    if (libtest_harness) {
-+      SS << " BOLERO_LIBTEST_HARNESS=1 BOLERO_TEST_NAME=\"" << test_name << "\"";
-+    }
-+
-+    SS << " BOLERO_LIBFUZZER_ARGS=\"";
-+    if (args.size() > 1)
-+      SS << args[1];
-+    for (unsigned i = 2; i < args.size(); ++i)
-+      SS << " " << args[i];
-+    SS << "\"";
-+
-+    SS << " " << args[0];
-+
-+    if (libtest_harness) {
-+      SS << " " << test_name << " --exact --nocapture --quiet --test-threads 1";
-+    }
-+
++    for (auto &Var : programEnvironment())
++      SS << " " << Var.first << "=" << quoted(Var.second);
++    for (auto &Arg : programArguments())
++      SS << " " << quoted(Arg);
      if (hasOutputFile())
 -      SS << ">" << getOutputFile() << " ";
-+      SS << " >" << getOutputFile();
++      SS << " >" << quoted(getOutputFile());
      if (isOutAndErrCombined())
 -      SS << "2>&1 ";
 -    std::string result = SS.str();
@@ -41,15 +106,159 @@ index f653fe3..678573e 100644
 -      result = result.substr(0, result.length() - 1);
 -    return result;
 +      SS << " 2>&1";
-+
 +    return SS.str();
    }
  
  private:
++  // Quote each argument separately to preserve literal input paths.
++  static std::string quoted(const std::string &Word) {
++#if LIBFUZZER_WINDOWS
++    return "\"" + Word + "\"";
++#else
++    std::string Quoted = "'";
++    for (char C : Word)
++      if (C == '\'')
++        Quoted += "'\\''";
++      else
++        Quoted += C;
++    return Quoted + "'";
++#endif
++  }
++
++  // The test a libtest-harnessed target relaunches, or null.
++  static const char *harnessedTestName() {
++    const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
++    if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
++      return nullptr;
++    const char *TestName = std::getenv("BOLERO_TEST_NAME");
++    return TestName && *TestName ? TestName : nullptr;
++  }
++
+   Command(Command &&Other) = delete;
+   Command &operator=(Command &&Other) = delete;
+ 
+@@ -171,6 +250,9 @@ private:
+ 
+   // If not empty, stdout is redirected to the named file.
+   std::string OutputFile;
++
++  // bolero: variables for the relaunched program only.
++  std::vector<std::pair<std::string, std::string>> ExtraEnv;
+ };
+ 
+ } // namespace fuzzer
 diff -ruNp libfuzzer/FuzzerDriver.cpp b/libfuzzer/FuzzerDriver.cpp
 --- libfuzzer/FuzzerDriver.cpp
 +++ b/libfuzzer/FuzzerDriver.cpp
-@@ -687,6 +687,9 @@ int FuzzerDriver(int *argc, char ***argv
+@@ -240,8 +240,9 @@ static void WorkerThread(const Command &
+       std::string CommandLine = Cmd.toString();
+       Printf("%s\n", CommandLine.c_str());
+     }
++    BoleroEntry Entry(&Cmd);
+     int ExitCode = ExecuteCommand(Cmd);
+-    if (ExitCode != 0)
++    if (!Entry.entered() || ExitCode != 0)
+       *HasErrors = true;
+     std::lock_guard<std::mutex> Lock(Mu);
+     Printf("================== Job %u exited with exit code %d ============\n",
+@@ -387,8 +388,12 @@ int CleanseCrashInput(const std::vector<
+       for (auto NewByte : ReplacementBytes) {
+         U[Idx] = NewByte;
+         WriteToFile(U, TmpFilePath);
++        BoleroEntry Entry(&Cmd);
+         auto ExitCode = ExecuteCommand(Cmd);
+         RemoveFile(TmpFilePath);
++        // bolero: A startup failure cannot confirm an input crash.
++        if (!Entry.entered())
++          exit(1);
+         if (!ExitCode) {
+           U[Idx] = OriginalByte;
+         } else {
+@@ -436,7 +441,13 @@ int MinimizeCrashInput(const std::vector
+ 
+     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
+     std::string CmdOutput;
++    BoleroEntry Entry(&Cmd);
+     bool Success = ExecuteCommand(Cmd, &CmdOutput);
++    // bolero: A startup failure cannot confirm an input crash.
++    if (!Entry.entered()) {
++      Printf("%s", CmdOutput.c_str());
++      exit(1);
++    }
+     if (Success) {
+       Printf("ERROR: the input %s did not crash\n", CurrentFilePath.c_str());
+       exit(1);
+@@ -456,8 +467,11 @@ int MinimizeCrashInput(const std::vector
+     Cmd.addFlag("exact_artifact_path", ArtifactPath);
+     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
+     CmdOutput.clear();
++    BoleroEntry InternalEntry(&Cmd);
+     Success = ExecuteCommand(Cmd, &CmdOutput);
+     Printf("%s", CmdOutput.c_str());
++    if (!InternalEntry.entered())
++      exit(1);
+     if (Success) {
+       if (Flags.exact_artifact_path) {
+         CurrentFilePath = Flags.exact_artifact_path;
+@@ -520,15 +534,44 @@ void Merge(Fuzzer *F, FuzzingOptions &Op
+   std::sort(NewCorpus.begin(), NewCorpus.end());
+ 
+   std::string CFPath = CFPathOrNull ? CFPathOrNull : TempPath("Merge", ".txt");
++  // bolero: Discard stale temporary control files left by earlier merges
++  // with the same PID. Preserve user-specified files for resumption.
++  if (!CFPathOrNull)
++    RemoveFile(CFPath);
+   std::vector<std::string> NewFiles;
+   std::set<uint32_t> NewFeatures, NewCov;
+-  CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
+-                      {}, &NewCov, CFPath, true, Flags.set_cover_merge);
+-  for (auto &Path : NewFiles)
+-    F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
++  bool Complete =
++      CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {},
++                          &NewFeatures, {}, &NewCov, CFPath, true,
++                          Flags.set_cover_merge);
+   // We are done, delete the control file if it was a temporary one.
+-  if (!Flags.merge_control_file)
++  if (!CFPathOrNull)
+     RemoveFile(CFPath);
++  // bolero: Callers may discard the original corpus on success. Check
++  // processing before copying and verify each write because libFuzzer
++  // can log success before writing any output. A later error leaves
++  // earlier successful writes in place.
++  if (!Complete)
++    exit(1);
++  for (auto &Path : NewFiles) {
++    Unit U = FileToVector(Path, Options.MaxLen, /*ExitOnError=*/false);
++    // This selected input contributed coverage. Skipping it now could
++    // lose coverage shared by other inputs that the merge discarded.
++    if (U.empty()) {
++      Printf("ERROR: bolero: %s was run, but is now gone, empty or not readable; "
++             "the merged corpus is not complete, so merge again\n",
++             Path.c_str());
++      exit(1);
++    }
++    std::string Written = F->WriteToOutputCorpus(U);
++    if (FileToVector(Written, 0, /*ExitOnError=*/false) != U) {
++      Printf("ERROR: bolero: could not write %s; the merged corpus is not "
++             "complete\n",
++             Written.c_str());
++      RemoveFile(Written);
++      exit(1);
++    }
++  }
+ 
+   exit(0);
+ }
+@@ -642,6 +685,7 @@ ReadCorpora(const std::vector<std::strin
+ int FuzzerDriver(int *argc, char ***argv, UserCallback Callback) {
+   using namespace fuzzer;
+   assert(argc && argv && "Argument pointers cannot be nullptr");
++  BoleroConfirmEntry();
+   std::string Argv0((*argv)[0]);
+   EF = new ExternalFunctions();
+   if (EF->LLVMFuzzerInitialize)
+@@ -687,6 +731,9 @@ int FuzzerDriver(int *argc, char ***argv
    Options.IgnoreOOMs = Flags.ignore_ooms;
    Options.IgnoreCrashes = Flags.ignore_crashes;
    Options.MaxTotalTimeSec = Flags.max_total_time;
@@ -76,19 +285,290 @@ diff -ruNp libfuzzer/FuzzerFlags.def b/libfuzzer/FuzzerFlags.def
  FUZZER_FLAG_INT(help, 0, "Print help.")
  FUZZER_FLAG_INT(fork, 0, "Experimental mode where fuzzing happens "
                  "in a subprocess")
+diff -ruNp libfuzzer/FuzzerFork.cpp b/libfuzzer/FuzzerFork.cpp
+--- libfuzzer/FuzzerFork.cpp
++++ b/libfuzzer/FuzzerFork.cpp
+@@ -75,6 +75,7 @@ struct FuzzJob {
+ 
+   // Fuzzing Outputs.
+   int ExitCode;
++  bool Entered = false;
+ 
+   ~FuzzJob() {
+     RemoveFile(CFPath);
+@@ -196,7 +197,8 @@ struct GlobalEnv {
+     return Job;
+   }
+ 
+-  void RunOneMergeJob(FuzzJob *Job) {
++  // bolero: returns whether the merge was complete.
++  bool RunOneMergeJob(FuzzJob *Job) {
+     auto Stats = ParseFinalStatsFromLog(Job->LogPath);
+     NumRuns += Stats.number_of_executed_units;
+ 
+@@ -226,19 +228,32 @@ struct GlobalEnv {
+            Stats.average_exec_per_sec, NumOOMs, NumTimeouts, NumCrashes,
+            secondsSinceProcessStartUp(), Job->JobId, Job->DftTimeInSeconds);
+ 
+-    if (MergeCandidates.empty()) return;
++    if (MergeCandidates.empty()) return true;
+ 
+     std::vector<std::string> FilesToAdd;
+     std::set<uint32_t> NewFeatures, NewCov;
+     bool IsSetCoverMerge =
+         !Job->Cmd.getFlagValue("set_cover_merge").compare("1");
+-    CrashResistantMerge(Args, {}, MergeCandidates, &FilesToAdd, Features,
+-                        &NewFeatures, Cov, &NewCov, Job->CFPath, false,
+-                        IsSetCoverMerge);
++    bool Complete = CrashResistantMerge(
++        Args, {}, MergeCandidates, &FilesToAdd, Features, &NewFeatures, Cov,
++        &NewCov, Job->CFPath, false, IsSetCoverMerge);
++    // bolero: Cleanup deletes the job directory. If selection failed,
++    // try to save every candidate before cleanup.
++    if (!Complete) {
++      FilesToAdd.clear();
++      for (auto &F : MergeCandidates)
++        FilesToAdd.push_back(F.File);
++    }
+     for (auto &Path : FilesToAdd) {
+       auto U = FileToVector(Path);
+       auto NewPath = DirPlusFile(MainCorpusDir, Hash(U));
+       WriteToFile(U, NewPath);
++      if (FileToVector(NewPath, 0, /*ExitOnError=*/false) != U) {
++        Printf("ERROR: bolero: could not write %s\n", NewPath.c_str());
++        RemoveFile(NewPath);
++        Complete = false;
++        continue;
++      }
+       if (Group) { // Insert the queue according to the size of the seed.
+         size_t UnitSize = U.size();
+         auto Idx =
+@@ -257,6 +272,7 @@ struct GlobalEnv {
+         if (TPC.PcIsFuncEntry(TE))
+           PrintPC("  NEW_FUNC: %p %F %L\n", "",
+                   TPC.GetNextInstructionPc(TE->PC));
++    return Complete;
+   }
+ 
+   void CollectDFT(const std::string &InputPath) {
+@@ -303,7 +319,9 @@ struct JobQueue {
+ void WorkerThread(JobQueue *FuzzQ, JobQueue *MergeQ) {
+   while (auto Job = FuzzQ->Pop()) {
+     // Printf("WorkerThread: job %p\n", Job);
++    BoleroEntry Entry(&Job->Cmd);
+     Job->ExitCode = ExecuteCommand(Job->Cmd);
++    Job->Entered = Entry.entered();
+     MergeQ->Push(Job);
+   }
+ }
+@@ -345,11 +363,14 @@ void FuzzWithFork(Random &Rand, const Fu
+   } else {
+     auto CFPath = DirPlusFile(Env.TempDir, "merge.txt");
+     std::set<uint32_t> NewFeatures, NewCov;
+-    CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
+-                        &NewFeatures, Env.Cov, &NewCov, CFPath,
+-                        /*Verbose=*/false, /*IsSetCoverMerge=*/false);
++    if (!CrashResistantMerge(Env.Args, {}, SeedFiles, &Env.Files, Env.Features,
++                             &NewFeatures, Env.Cov, &NewCov, CFPath,
++                             /*Verbose=*/false, /*IsSetCoverMerge=*/false)) {
++      RmDirRecursive(Env.TempDir);
++      exit(1);
++    }
+     Env.Features.insert(NewFeatures.begin(), NewFeatures.end());
+-    Env.Cov.insert(NewFeatures.begin(), NewFeatures.end());
++    Env.Cov.insert(NewCov.begin(), NewCov.end());
+     RemoveFile(CFPath);
+   }
+ 
+@@ -392,8 +413,18 @@ void FuzzWithFork(Random &Rand, const Fu
+       break;
+     }
+     Fuzzer::MaybeExitGracefully();
++    // bolero: A worker that never entered libFuzzer failed to start.
++    // Treat that as fatal even when -ignore_crashes is set.
++    if (!Job->Entered) {
++      Printf("INFO: log from the inner process:\n%s",
++             FileToString(Job->LogPath).c_str());
++      if (!ExitCode)
++        ExitCode = 1;
++      StopJobs();
++      break;
++    }
+ 
+-    Env.RunOneMergeJob(Job.get());
++    bool Merged = Env.RunOneMergeJob(Job.get());
+ 
+     // merge the corpus .
+     JobExecuted++;
+@@ -408,9 +439,10 @@ void FuzzWithFork(Random &Rand, const Fu
+       std::set<uint32_t> TmpFeatures, TmpCov;
+       Env.Files.clear();
+       Env.FilesSizes.clear();
+-      CrashResistantMerge(Env.Args, {}, CurrentSeedFiles, &Env.Files,
+-                          TmpFeatures, &TmpNewFeatures, TmpCov, &TmpNewCov,
+-                          CFPath, /*Verbose=*/false, /*IsSetCoverMerge=*/false);
++      Merged &= CrashResistantMerge(
++          Env.Args, {}, CurrentSeedFiles, &Env.Files, TmpFeatures,
++          &TmpNewFeatures, TmpCov, &TmpNewCov, CFPath, /*Verbose=*/false,
++          /*IsSetCoverMerge=*/false);
+       for (auto &path : Env.Files)
+         Env.FilesSizes.push_back(FileSize(path));
+       RemoveFile(CFPath);
+@@ -434,14 +466,18 @@ void FuzzWithFork(Random &Rand, const Fu
+     else
+       Env.NumCorpuses = 80;
+ 
+-    // Continue if our crash is one of the ignored ones.
+-    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode)
++    // bolero: Clear ignored failures so the last one cannot set the
++    // parent's exit status.
++    if (Options.IgnoreTimeouts && ExitCode == Options.TimeoutExitCode) {
+       Env.NumTimeouts++;
+-    else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode)
++      ExitCode = 0;
++    } else if (Options.IgnoreOOMs && ExitCode == Options.OOMExitCode) {
+       Env.NumOOMs++;
+-    else if (ExitCode != 0) {
++      ExitCode = 0;
++    } else if (ExitCode != 0) {
+       Env.NumCrashes++;
+       if (Options.IgnoreCrashes) {
++        ExitCode = 0;
+         std::ifstream In(Job->LogPath);
+         std::string Line;
+         while (std::getline(In, Line, '\n'))
+@@ -457,6 +493,14 @@ void FuzzWithFork(Random &Rand, const Fu
+       }
+     }
+ 
++    // bolero: Stop on merge failure even when worker crashes are ignored.
++    if (!Merged) {
++      if (!ExitCode)
++        ExitCode = 1;
++      StopJobs();
++      break;
++    }
++
+     // Stop if we are over the time budget.
+     // This is not precise, since other threads are still running
+     // and we will wait while joining them.
+@@ -481,11 +525,28 @@ void FuzzWithFork(Random &Rand, const Fu
+   for (auto &T : Threads)
+     T.join();
+ 
++  // bolero: Workers can finish after the budget expires. Preserve any
++  // earlier failure. Otherwise propagate the first unignored failure.
++  for (; !MergeQ.Qu.empty(); MergeQ.Qu.pop()) {
++    std::unique_ptr<FuzzJob> Job(MergeQ.Qu.front());
++    if (!Job || ExitCode != 0)
++      continue;
++    bool Ignored =
++        Job->ExitCode != Options.InterruptExitCode &&
++        (Options.IgnoreCrashes ||
++         (Options.IgnoreTimeouts && Job->ExitCode == Options.TimeoutExitCode) ||
++         (Options.IgnoreOOMs && Job->ExitCode == Options.OOMExitCode));
++    if (Job->Entered && (Job->ExitCode == 0 || Ignored))
++      continue;
++    Printf("INFO: log from the inner process:\n%s",
++           FileToString(Job->LogPath).c_str());
++    ExitCode = Job->ExitCode ? Job->ExitCode : 1;
++  }
++
+   // The workers have terminated. Don't try to remove the directory before they
+   // terminate to avoid a race condition preventing cleanup on Windows.
+   RmDirRecursive(Env.TempDir);
+ 
+-  // Use the exit code from the last child process.
+   Printf("INFO: exiting: %d time: %zds\n", ExitCode,
+          Env.secondsSinceProcessStartUp());
+   exit(ExitCode);
+diff -ruNp libfuzzer/FuzzerIO.h b/libfuzzer/FuzzerIO.h
+--- libfuzzer/FuzzerIO.h
++++ b/libfuzzer/FuzzerIO.h
+@@ -103,6 +103,10 @@ int CloseFile(int Fd);
+ int DuplicateFile(int Fd);
+ 
+ void RemoveFile(const std::string &Path);
++
++// bolero: Roll back a partial merge record to Size bytes. Platforms
++// that cannot truncate the control file discard it to force a failure.
++void TruncateFile(const std::string &Path, size_t Size);
+ void RenameFile(const std::string &OldPath, const std::string &NewPath);
+ 
+ intptr_t GetHandleFromFd(int fd);
+diff -ruNp libfuzzer/FuzzerIOPosix.cpp b/libfuzzer/FuzzerIOPosix.cpp
+--- libfuzzer/FuzzerIOPosix.cpp
++++ b/libfuzzer/FuzzerIOPosix.cpp
+@@ -123,6 +123,11 @@ void RemoveFile(const std::string &Path)
+   unlink(Path.c_str());
+ }
+ 
++void TruncateFile(const std::string &Path, size_t Size) {
++  if (truncate(Path.c_str(), Size))
++    RemoveFile(Path);
++}
++
+ void RenameFile(const std::string &OldPath, const std::string &NewPath) {
+   rename(OldPath.c_str(), NewPath.c_str());
+ }
+diff -ruNp libfuzzer/FuzzerIOWindows.cpp b/libfuzzer/FuzzerIOWindows.cpp
+--- libfuzzer/FuzzerIOWindows.cpp
++++ b/libfuzzer/FuzzerIOWindows.cpp
+@@ -230,6 +230,11 @@ void RemoveFile(const std::string &Path)
+   _unlink(Path.c_str());
+ }
+ 
++void TruncateFile(const std::string &Path, size_t) {
++  // Discard the control file so the parent rejects the incomplete merge.
++  RemoveFile(Path);
++}
++
+ void RenameFile(const std::string &OldPath, const std::string &NewPath) {
+   rename(OldPath.c_str(), NewPath.c_str());
+ }
 diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 --- libfuzzer/FuzzerInternal.h
 +++ b/libfuzzer/FuzzerInternal.h
-@@ -105,6 +105,8 @@ private:
+@@ -16,6 +16,7 @@
+ #include "FuzzerExtFunctions.h"
+ #include "FuzzerInterface.h"
+ #include "FuzzerOptions.h"
++#include "FuzzerPlatform.h"
+ #include "FuzzerSHA1.h"
+ #include "FuzzerValueBitMap.h"
+ #include <algorithm>
+@@ -24,6 +25,9 @@
+ #include <climits>
+ #include <cstdlib>
+ #include <string.h>
++#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
++#include <pthread.h>
++#endif
+ 
+ namespace fuzzer {
+ 
+@@ -89,6 +93,9 @@ public:
+   void HandleMalloc(size_t Size);
+   static void MaybeExitGracefully();
+   std::string WriteToOutputCorpus(const Unit &U);
++  void BoleroCheckpoint();
++  void BoleroInputFailed();
++  void BoleroStartClock();
+ 
+ private:
+   void AlarmCallback();
+@@ -105,6 +112,10 @@ private:
                    size_t Features = 0);
    void PrintStatusForNewUnit(const Unit &U, const char *Text);
    void CheckExitOnSrcPosOrItem();
 +  void NotifyBoleroObserver(int Event);
++  void BoleroPulse();
++  void BoleroProgress(int Event);
 +  bool BoleroPlateaued() const;
  
    static void StaticDeathCallback();
    void DumpCurrentUnit(const char *Prefix);
-@@ -121,6 +123,12 @@ private:
+@@ -121,6 +132,26 @@ private:
    size_t NumberOfNewUnitsAdded = 0;
  
    size_t LastCorpusUpdateRun = 0;
@@ -98,13 +578,37 @@ diff -ruNp libfuzzer/FuzzerInternal.h b/libfuzzer/FuzzerInternal.h
 +  size_t BoleroLastEdgeRun = 0;
 +  size_t BoleroLastEdges = 0;
 +  bool BoleroStoppedOnPlateau = false;
++  // bolero: Absolute deadline in milliseconds on UnitStartTime's clock.
++  // Zero disables forwarding. The alarm may arrive on another thread.
++  std::atomic<int64_t> BoleroUnitDeadline{0};
++  // bolero: Preserve a test failure if shrinking or reporting hangs.
++  std::atomic<bool> BoleroUnitFailed{false};
++#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
++  // bolero: the thread that made this Fuzzer, and runs the target.
++  pthread_t BoleroFuzzingThread = pthread_self();
++#endif
++  // bolero: Earliest time for the next periodic checkpoint.
++  std::chrono::steady_clock::time_point BoleroNextPulse;
++  // bolero: Restrict failure checkpoints to fuzzing runs. Standalone replay
++  // and merge also execute the target and must preserve any previous report.
++  bool BoleroLooping = false;
  
    bool HasMoreMallocsThanFrees = false;
    size_t NumberOfLeakDetectionAttempts = 0;
 diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 --- libfuzzer/FuzzerLoop.cpp
 +++ b/libfuzzer/FuzzerLoop.cpp
-@@ -45,6 +45,78 @@ bool RunningUserCallback = false;
+@@ -20,6 +20,9 @@
+ #include <memory>
+ #include <mutex>
+ #include <set>
++#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
++#include <signal.h>
++#endif
+ 
+ #if defined(__has_include)
+ #if __has_include(<sanitizer / lsan_interface.h>)
+@@ -45,6 +48,134 @@ bool RunningUserCallback = false;
  // Only one Fuzzer per process.
  static Fuzzer *F;
  
@@ -136,6 +640,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  kBoleroNew = 1,    // an input added coverage
 +  kBoleroReduce = 2, // an input replaced a larger one with the same coverage
 +  kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
++  kBoleroPulse = 4,  // periodic checkpoint or immediate failure checkpoint
 +};
 +static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 +
@@ -144,9 +649,10 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +    return;
 +  BoleroLibFuzzerStats S;
 +  S.Runs = TotalNumberOfRuns;
-+  S.ElapsedMicros =
-+      duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
-+          .count();
++  // Not negative, though the system's clock may be set back.
++  S.ElapsedMicros = std::max<int64_t>(
++      0, duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
++             .count());
 +  S.Cov = TPC.GetTotalPCCoverage();
 +  S.Features = Corpus.NumFeatures();
 +  S.CorpusUnits = Corpus.NumActiveUnits();
@@ -159,7 +665,61 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  S.PlateauDoublings = Options.PlateauDoublings > 0 ? Options.PlateauDoublings : 0;
 +  S.PlateauMinRuns = Options.PlateauMinRuns;
 +  S.StoppedOnPlateau = BoleroStoppedOnPlateau;
++  // The observer is instrumented too. Restore the comparison tables so
++  // clock-driven checkpoints cannot influence mutations for a fixed seed.
++  auto TORC4 = TPC.TORC4;
++  auto TORC8 = TPC.TORC8;
 +  BoleroObserver(Event, &S);
++  TPC.TORC4 = TORC4;
++  TPC.TORC8 = TORC8;
++}
++
++// bolero: Check the clock between inputs on the fuzzing thread. Coverage
++// counters reset before the next input, so periodic reporting adds no
++// target coverage. A background thread could add edges during an input.
++void Fuzzer::BoleroPulse() {
++  if (!BoleroObserver)
++    return;
++  auto Now = steady_clock::now();
++  if (Now < BoleroNextPulse)
++    return;
++  BoleroNextPulse = Now + seconds(1);
++  NotifyBoleroObserver(kBoleroPulse);
++}
++
++// bolero: Track the last edge gain for plateau detection, including
++// coverage from inputs reloaded from a shared corpus.
++void Fuzzer::BoleroProgress(int Event) {
++  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
++    BoleroLastEdges = TPC.GetTotalPCCoverage();
++    BoleroLastEdgeRun = TotalNumberOfRuns;
++  }
++  NotifyBoleroObserver(Event);
++}
++
++void Fuzzer::BoleroCheckpoint() {
++  if (BoleroLooping)
++    NotifyBoleroObserver(kBoleroPulse);
++}
++
++static int64_t Milliseconds(system_clock::time_point Time) {
++  return duration_cast<milliseconds>(Time.time_since_epoch()).count();
++}
++
++// bolero: Give the next operation a fresh per-input timeout.
++void Fuzzer::BoleroStartClock() {
++  UnitStartTime = system_clock::now();
++  if (Options.UnitTimeoutSec > 0)
++    BoleroUnitDeadline.store(Milliseconds(UnitStartTime) +
++                                 int64_t(Options.UnitTimeoutSec) * 1000,
++                             std::memory_order_relaxed);
++}
++
++void Fuzzer::BoleroInputFailed() {
++  // Reset the deadline before marking the input as failed.
++  BoleroStartClock();
++  BoleroUnitFailed.store(true, std::memory_order_relaxed);
++  BoleroCheckpoint();
 +}
 +
 +// bolero: edge coverage has not grown for -plateau_doublings doublings of the
@@ -183,19 +743,104 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  // Leak detection is expensive, so we first check if there were more mallocs
  // than frees (using the sanitizer malloc hooks) and only then try to call lsan.
  struct MallocFreeTracer {
-@@ -665,6 +737,11 @@ void Fuzzer::ReportNewCoverage(InputInfo
+@@ -277,8 +408,15 @@ void Fuzzer::AlarmCallback() {
+   // In Windows and Fuchsia, Alarm callback is executed by a different thread.
+   // NetBSD's current behavior needs this change too.
+ #if !LIBFUZZER_WINDOWS && !LIBFUZZER_NETBSD && !LIBFUZZER_FUCHSIA
+-  if (!InFuzzingThread())
++  if (!InFuzzingThread()) {
++    // bolero: Under libtest, SIGALRM can reach the main thread while a
++    // worker runs the target. Forward only overdue alarms to avoid
++    // interrupting a target still within its time budget.
++    int64_t Deadline = BoleroUnitDeadline.load(std::memory_order_relaxed);
++    if (Deadline && Milliseconds(system_clock::now()) >= Deadline)
++      pthread_kill(BoleroFuzzingThread, SIGALRM);
+     return;
++  }
+ #endif
+   if (!RunningUserCallback)
+     return; // We have not started running units yet.
+@@ -295,6 +433,18 @@ void Fuzzer::AlarmCallback() {
+     Printf("ALARM: working on the last Unit for %zd seconds\n", Seconds);
+     Printf("       and the timeout value is %d (use -timeout=N to change)\n",
+            Options.UnitTimeoutSec);
++    // bolero: Shrinking or reporting timed out after the test failed.
++    // Save the original input and preserve the failure exit code.
++    if (BoleroUnitFailed.load(std::memory_order_relaxed)) {
++      Printf("==%lu== ERROR: bolero: the test failed, and then shrinking or "
++             "reporting the input hung; this is the input as it failed\n",
++             GetPid());
++      DumpCurrentUnit("crash-");
++      PrintStackTrace();
++      Printf("SUMMARY: bolero: test failure, not shrunk\n");
++      PrintFinalStats();
++      _Exit(Options.ErrorExitCode);
++    }
+     DumpCurrentUnit("timeout-");
+     Printf("==%lu== ERROR: libFuzzer: timeout after %d seconds\n", GetPid(),
+            Seconds);
+@@ -430,10 +580,13 @@ void Fuzzer::RereadOutputCorpus(size_t M
+     if (!Corpus.HasUnit(U)) {
+       if (RunOne(U.data(), U.size())) {
+         CheckExitOnSrcPosOrItem();
++        // Reloaded inputs also contribute to coverage in this run.
++        BoleroProgress(kBoleroNew);
+         Reloaded = true;
+         if (Options.Verbosity >= 2)
+           Printf("Reloaded %s\n", AdditionalCorpusPaths[i].c_str());
+       }
++      BoleroPulse();
+     }
+   }
+   if (Reloaded)
+@@ -605,10 +758,11 @@ ATTRIBUTE_NOINLINE void Fuzzer::ExecuteC
+   {
+     ScopedEnableMsanInterceptorChecks S;
+     AllocTracer.Start(Options.TraceMalloc);
+-    UnitStartTime = system_clock::now();
++    BoleroStartClock();
+     TPC.ResetMaps();
+     RunningUserCallback = true;
+     int Res = CB(DataCopy, Size);
++    BoleroUnitDeadline.store(0, std::memory_order_relaxed);
+     RunningUserCallback = false;
+     UnitStopTime = system_clock::now();
+     (void)Res;
+@@ -665,6 +819,7 @@ void Fuzzer::ReportNewCoverage(InputInfo
    NumberOfNewUnitsAdded++;
    CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
    LastCorpusUpdateRun = TotalNumberOfRuns;
-+  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
-+    BoleroLastEdges = TPC.GetTotalPCCoverage();
-+    BoleroLastEdgeRun = TotalNumberOfRuns;
-+  }
-+  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
++  BoleroProgress(II->Reduced ? kBoleroReduce : kBoleroNew);
  }
  
  // Tries detecting a memory leak on the particular input that we have just
-@@ -833,6 +910,10 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+@@ -738,6 +893,8 @@ void Fuzzer::MutateAndTestOne() {
+     if (TotalNumberOfRuns >= Options.MaxNumberOfRuns)
+       break;
+     MaybeExitGracefully();
++    // A batch of -mutate_depth inputs can span several checkpoints.
++    BoleroPulse();
+     size_t NewSize = 0;
+     if (II.HasFocusFunction && !II.DataFlowTraceForFocusFunction.empty() &&
+         Size <= CurrentMaxMutationLen)
+@@ -799,6 +956,8 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+     SetMaxInputLen(std::min(std::max(kMinDefaultLen, MaxSize), kMaxSaneLen));
+   assert(MaxInputLen > 0);
+ 
++  // Before the first input, which may hang or crash.
++  BoleroPulse();
+   // Test the callback with empty input and never try it again.
+   uint8_t dummy = 0;
+   ExecuteCallback(&dummy, 0);
+@@ -823,6 +982,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+     for (auto &SF : CorporaFiles) {
+       auto U = FileToVector(SF.File, MaxInputLen, /*ExitOnError=*/false);
+       assert(U.size() <= MaxInputLen);
++      BoleroPulse();
+       RunOne(U.data(), U.size(), /*MayDeleteFile*/ false, /*II*/ nullptr,
+              /*ForceAddToCorpus*/ Options.KeepSeed,
+              /*FoundUniqFeatures*/ nullptr);
+@@ -833,6 +993,10 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
    }
  
    PrintStats("INITED");
@@ -206,7 +851,15 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    if (!Options.FocusFunction.empty()) {
      Printf("INFO: %zd/%zd inputs touch the focus function\n",
             Corpus.NumInputsThatTouchFocusFunction(), Corpus.size());
-@@ -877,6 +958,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -850,6 +1014,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(s
+ }
+ 
+ void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
++  BoleroLooping = true;
+   auto FocusFunctionOrAuto = Options.FocusFunction;
+   DFT.Init(Options.DataFlowTrace, &FocusFunctionOrAuto, CorporaFiles,
+            MD.GetRand());
+@@ -877,6 +1042,15 @@ void Fuzzer::Loop(std::vector<SizedFile>
        break;
      if (TimedOut())
        break;
@@ -222,7 +875,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
  
      // Update TmpMaxMutationLen
      if (Options.LenControl) {
-@@ -898,6 +988,7 @@ void Fuzzer::Loop(std::vector<SizedFile>
+@@ -898,6 +1072,7 @@ void Fuzzer::Loop(std::vector<SizedFile>
    }
  
    PrintStats("DONE  ", "\n");
@@ -230,7 +883,7 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
    MD.PrintRecommendedDictionary();
  }
  
-@@ -922,6 +1013,13 @@ void Fuzzer::MinimizeCrashLoop(const Uni
+@@ -922,6 +1097,28 @@ void Fuzzer::MinimizeCrashLoop(const Uni
  
  extern "C" {
  
@@ -241,9 +894,323 @@ diff -ruNp libfuzzer/FuzzerLoop.cpp b/libfuzzer/FuzzerLoop.cpp
 +  fuzzer::BoleroObserver = Observer;
 +}
 +
++// bolero: The target calls this on failure before aborting. Bypass the
++// periodic rate limit so even short runs can save their progress. Never
++// call the observer from a signal handler.
++// A subsequent hang preserves the original failure classification.
++ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
++  if (fuzzer::F)
++    fuzzer::F->BoleroInputFailed();
++}
++
++// bolero: Reset the timeout for each shrink attempt and failure callback.
++ATTRIBUTE_INTERFACE void BoleroLibFuzzerStartClock() {
++  if (fuzzer::F)
++    fuzzer::F->BoleroStartClock();
++}
++
  ATTRIBUTE_INTERFACE size_t
  LLVMFuzzerMutate(uint8_t *Data, size_t Size, size_t MaxSize) {
    assert(fuzzer::F);
+diff -ruNp libfuzzer/FuzzerMerge.cpp b/libfuzzer/FuzzerMerge.cpp
+--- libfuzzer/FuzzerMerge.cpp
++++ b/libfuzzer/FuzzerMerge.cpp
+@@ -15,6 +15,8 @@
+ #include "FuzzerTracePC.h"
+ #include "FuzzerUtil.h"
+ 
++#include <cerrno>
++#include <cstdio>
+ #include <fstream>
+ #include <iterator>
+ #include <set>
+@@ -196,6 +198,15 @@ std::set<uint32_t> Merger::AllFeatures()
+   return S;
+ }
+ 
++// bolero: Distinguish a missing path from other open failures.
++static bool IsUnreadable(const std::string &Path) {
++  if (FILE *F = fopen(Path.c_str(), "rb")) {
++    fclose(F);
++    return false;
++  }
++  return errno != ENOENT;
++}
++
+ // Inner process. May crash if the target crashes.
+ void Fuzzer::CrashResistantMergeInternalStep(const std::string &CFPath,
+                                              bool IsSetCoverMerge) {
+@@ -214,6 +225,19 @@ void Fuzzer::CrashResistantMergeInternal
+          M.Files.size() - M.FirstNotProcessedFile);
+ 
+   std::ofstream OF(CFPath, std::ofstream::out | std::ofstream::app);
++  // bolero: Roll back a partial record on write failure. A lone STARTED
++  // marker would make the parent treat the input as a target crash.
++  size_t Recorded = FileSize(CFPath);
++  auto FlushOrExit = [&]() {
++    OF.flush();
++    if (OF)
++      return;
++    Printf("ERROR: bolero: could not write to the control file '%s'\n",
++           CFPath.c_str());
++    OF.close();
++    TruncateFile(CFPath, Recorded);
++    exit(1);
++  };
+   std::set<size_t> AllFeatures;
+   auto PrintStatsWrapper = [this, &AllFeatures](const char* Where) {
+     this->PrintStats(Where, "\n", 0, AllFeatures.size());
+@@ -221,7 +245,20 @@ void Fuzzer::CrashResistantMergeInternal
+   std::set<const TracePC::PCTableEntry *> AllPCs;
+   for (size_t i = M.FirstNotProcessedFile; i < M.Files.size(); i++) {
+     Fuzzer::MaybeExitGracefully();
+-    auto U = FileToVector(M.Files[i].Name);
++    auto U = FileToVector(M.Files[i].Name, 0, /*ExitOnError=*/false);
++    // bolero: Only nonempty files enter the input list. Record size zero
++    // for a file removed or emptied since listing so a future merge can
++    // retry it. Other open errors fail the merge.
++    if (U.empty()) {
++      if (IsUnreadable(M.Files[i].Name)) {
++        Printf("ERROR: bolero: could not read '%s'\n", M.Files[i].Name.c_str());
++        exit(1);
++      }
++      OF << "STARTED " << i << " 0\nFT " << i << "\nCOV " << i << "\n";
++      FlushOrExit();
++      Recorded = FileSize(CFPath);
++      continue;
++    }
+     if (U.size() > MaxInputLen) {
+       U.resize(MaxInputLen);
+       U.shrink_to_fit();
+@@ -229,7 +266,7 @@ void Fuzzer::CrashResistantMergeInternal
+ 
+     // Write the pre-run marker.
+     OF << "STARTED " << i << " " << U.size() << "\n";
+-    OF.flush();  // Flush is important since Command::Execute may crash.
++    FlushOrExit();  // Flush is important since Command::Execute may crash.
+     // Run.
+     TPC.ResetMaps();
+     ExecuteCallback(U.data(), U.size());
+@@ -261,7 +298,8 @@ void Fuzzer::CrashResistantMergeInternal
+         OF << " " << TPC.PCTableEntryIdx(TE);
+     });
+     OF << "\n";
+-    OF.flush();
++    FlushOrExit();
++    Recorded = FileSize(CFPath);
+   }
+   PrintStatsWrapper("DONE  ");
+ }
+@@ -413,6 +451,7 @@ WriteNewControlFile(const std::string &C
+   ControlFile << FilesToUseFromOldCorpus << "\n";
+   for (auto &FN: FilesToUse)
+     ControlFile << FN << "\n";
++  ControlFile.flush();
+ 
+   if (!ControlFile) {
+     Printf("MERGE-OUTER: failed to write to the control file: %s\n",
+@@ -423,8 +462,23 @@ WriteNewControlFile(const std::string &C
+   return FilesToUse.size();
+ }
+ 
++// bolero: Match paths separately for each corpus. The total count can
++// stay the same when files change or move between corpora.
++static bool ListsInputs(const Merger &M, const std::vector<SizedFile> &OldCorpus,
++                        const std::vector<SizedFile> &NewCorpus) {
++  std::multiset<std::string> Old, New, ListedOld, ListedNew;
++  for (auto &SF : OldCorpus)
++    Old.insert(SF.File);
++  for (auto &SF : NewCorpus)
++    New.insert(SF.File);
++  for (size_t i = 0; i < M.Files.size(); i++)
++    (i < M.NumFilesInFirstCorpus ? ListedOld : ListedNew)
++        .insert(M.Files[i].Name);
++  return Old == ListedOld && New == ListedNew;
++}
++
+ // Outer process. Does not call the target code and thus should not fail.
+-void CrashResistantMerge(const std::vector<std::string> &Args,
++bool CrashResistantMerge(const std::vector<std::string> &Args,
+                          const std::vector<SizedFile> &OldCorpus,
+                          const std::vector<SizedFile> &NewCorpus,
+                          std::vector<std::string> *NewFiles,
+@@ -434,8 +488,9 @@ void CrashResistantMerge(const std::vect
+                          std::set<uint32_t> *NewCov, const std::string &CFPath,
+                          bool V, /*Verbose*/
+                          bool IsSetCoverMerge) {
+-  if (NewCorpus.empty() && OldCorpus.empty()) return;  // Nothing to merge.
++  if (NewCorpus.empty() && OldCorpus.empty()) return true;  // Nothing to merge.
+   size_t NumAttempts = 0;
++  bool AlreadyProcessed = false;
+   std::vector<MergeFileInfo> KnownFiles;
+   if (FileSize(CFPath)) {
+     VPrintf(V, "MERGE-OUTER: non-empty control file provided: '%s'\n",
+@@ -450,22 +505,37 @@ void CrashResistantMerge(const std::vect
+         VPrintf(V, "MERGE-OUTER: '%s' will be skipped as unlucky "
+                "(merge has stumbled on it the last time)\n",
+                M.LastFailure.c_str());
+-      if (M.FirstNotProcessedFile >= M.Files.size()) {
+-        // Merge has already been completed with the given merge control file.
+-        if (M.Files.size() == OldCorpus.size() + NewCorpus.size()) {
+-          VPrintf(
+-              V,
+-              "MERGE-OUTER: nothing to do, merge has been completed before\n");
+-          exit(0);
+-        }
+-
+-        // Number of input files likely changed, start merge from scratch, but
+-        // reuse coverage information from the given merge control file.
+-        VPrintf(
+-            V,
+-            "MERGE-OUTER: starting merge from scratch, but reusing coverage "
+-            "information from the given control file\n");
+-        KnownFiles = M.Files;
++      // bolero: Recheck previously missing inputs in case they reappeared.
++      bool SomeGone = false;
++      for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
++        SomeGone |= !M.Files[i].Size;
++      if (SomeGone || !ListsInputs(M, OldCorpus, NewCorpus)) {
++        // bolero: Reuse coverage only if every previously processed input
++        // is still present. Later records can omit coverage from earlier
++        // inputs, so dropping one can invalidate the remaining records.
++        std::set<std::string> Inputs;
++        for (auto Corpus : {&OldCorpus, &NewCorpus})
++          for (auto &SF : *Corpus)
++            Inputs.insert(SF.File);
++        for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
++          if (!M.Files[i].Size) {
++            // A skipped input contributed no coverage to later records.
++          } else if (Inputs.count(M.Files[i].Name)) {
++            KnownFiles.push_back(M.Files[i]);
++          } else {
++            KnownFiles.clear();
++            break;
++          }
++        VPrintf(V, "MERGE-OUTER: starting merge from scratch, %s\n",
++                KnownFiles.empty()
++                    ? "as inputs in the given control file are gone"
++                    : "but reusing coverage information from the given control "
++                      "file");
++      } else if (M.FirstNotProcessedFile >= M.Files.size()) {
++        // bolero: Processing finished, but the previous merge may have
++        // failed to write its output. Repeat selection and copying.
++        VPrintf(V, "MERGE-OUTER: all files have been processed before\n");
++        AlreadyProcessed = true;
+       } else {
+         // There is a merge in progress, continue.
+         NumAttempts = M.Files.size() - M.FirstNotProcessedFile;
+@@ -475,22 +545,28 @@ void CrashResistantMerge(const std::vect
+     }
+   }
+ 
+-  if (!NumAttempts) {
++  if (!NumAttempts && !AlreadyProcessed) {
+     // The supplied control file is empty or bad, create a fresh one.
+     VPrintf(V, "MERGE-OUTER: "
+             "%zd files, %zd in the initial corpus, %zd processed earlier\n",
+             OldCorpus.size() + NewCorpus.size(), OldCorpus.size(),
+             KnownFiles.size());
+     NumAttempts = WriteNewControlFile(CFPath, OldCorpus, NewCorpus, KnownFiles);
++    // bolero: a control file without inputs is not valid.
++    if (!NumAttempts) {
++      KnownFiles.clear();
++      NumAttempts =
++          WriteNewControlFile(CFPath, OldCorpus, NewCorpus, KnownFiles);
++    }
+   }
+ 
+-  // Execute the inner process until it passes.
+-  // Every inner process should execute at least one input.
++  // Retry while the inner process makes progress.
+   Command BaseCmd(Args);
+   BaseCmd.removeFlag("merge");
+   BaseCmd.removeFlag("set_cover_merge");
+   BaseCmd.removeFlag("fork");
+   BaseCmd.removeFlag("collect_data_flow");
++  size_t ControlFileSize = FileSize(CFPath);
+   for (size_t Attempt = 1; Attempt <= NumAttempts; Attempt++) {
+     Fuzzer::MaybeExitGracefully();
+     VPrintf(V, "MERGE-OUTER: attempt %zd\n", Attempt);
+@@ -504,10 +580,25 @@ void CrashResistantMerge(const std::vect
+       Cmd.combineOutAndErr();
+     }
+     auto ExitCode = ExecuteCommand(Cmd);
+-    if (!ExitCode) {
++    // bolero: Check the control file even on exit status zero. The child
++    // may have stopped early, crashed with -error_exitcode=0 or run a
++    // different test.
++    size_t NewSize = FileSize(CFPath);
++    Merger Progress;
++    std::ifstream ProgressFile(CFPath);
++    bool Processed = Progress.Parse(ProgressFile, /*ParseCoverage=*/false) &&
++                     Progress.FirstNotProcessedFile >= Progress.Files.size();
++    bool Stumbled = NewSize != ControlFileSize && !Progress.LastFailure.empty();
++    if (!ExitCode && Processed && !Stumbled) {
+       VPrintf(V, "MERGE-OUTER: successful in %zd attempt(s)\n", Attempt);
+       break;
+     }
++    if (NewSize == ControlFileSize) {
++      VPrintf(V, "MERGE-OUTER: attempt %zd processed nothing, giving up\n",
++              Attempt);
++      break;
++    }
++    ControlFileSize = NewSize;
+   }
+   // Read the control file and do the merge.
+   Merger M;
+@@ -522,7 +613,29 @@ void CrashResistantMerge(const std::vect
+           "MERGE-OUTER: consumed %zdMb (%zdMb rss) to parse the control file\n",
+           M.ApproximateMemoryConsumption() >> 20, GetPeakRSSMb());
+ 
+-  M.Files.insert(M.Files.end(), KnownFiles.begin(), KnownFiles.end());
++  size_t NumGone = 0;
++  for (size_t i = 0; i < M.FirstNotProcessedFile; i++)
++    NumGone += !M.Files[i].Size;
++  if (NumGone)
++    Printf("INFO: bolero: %zd of %zd files were gone before the merge got to "
++           "them\n",
++           NumGone, M.Files.size());
++  bool Complete = M.FirstNotProcessedFile >= M.Files.size();
++  if (!Complete)
++    Printf("ERROR: bolero: the merge processed only %zd of %zd files\n",
++           M.FirstNotProcessedFile, M.Files.size());
++  // bolero: Keep reused records from the first corpus in its partition
++  // so the merge doesn't select those files for copying again.
++  std::set<std::string> FirstCorpus;
++  for (auto &SF : OldCorpus)
++    FirstCorpus.insert(SF.File);
++  auto NewKnownFiles = std::stable_partition(
++      KnownFiles.begin(), KnownFiles.end(), [&](const MergeFileInfo &File) {
++        return FirstCorpus.count(File.Name) != 0;
++      });
++  M.NumFilesInFirstCorpus += NewKnownFiles - KnownFiles.begin();
++  M.Files.insert(M.Files.begin(), KnownFiles.begin(), NewKnownFiles);
++  M.Files.insert(M.Files.end(), NewKnownFiles, KnownFiles.end());
+   if (IsSetCoverMerge)
+     M.SetCoverMerge(InitialFeatures, NewFeatures, InitialCov, NewCov, NewFiles);
+   else
+@@ -530,6 +643,7 @@ void CrashResistantMerge(const std::vect
+   VPrintf(V, "MERGE-OUTER: %zd new files with %zd new features added; "
+           "%zd new coverage edges\n",
+          NewFiles->size(), NewFeatures->size(), NewCov->size());
++  return Complete;
+ }
+ 
+ } // namespace fuzzer
+diff -ruNp libfuzzer/FuzzerMerge.h b/libfuzzer/FuzzerMerge.h
+--- libfuzzer/FuzzerMerge.h
++++ b/libfuzzer/FuzzerMerge.h
+@@ -78,7 +78,9 @@ struct Merger {
+   std::set<uint32_t> AllFeatures() const;
+ };
+ 
+-void CrashResistantMerge(const std::vector<std::string> &Args,
++// bolero: Return true if the control file accounts for every input.
++// On failure, NewFiles may contain only a subset of the required files.
++bool CrashResistantMerge(const std::vector<std::string> &Args,
+                          const std::vector<SizedFile> &OldCorpus,
+                          const std::vector<SizedFile> &NewCorpus,
+                          std::vector<std::string> *NewFiles,
 diff -ruNp libfuzzer/FuzzerOptions.h b/libfuzzer/FuzzerOptions.h
 --- libfuzzer/FuzzerOptions.h
 +++ b/libfuzzer/FuzzerOptions.h
@@ -257,3 +1224,272 @@ diff -ruNp libfuzzer/FuzzerOptions.h b/libfuzzer/FuzzerOptions.h
    int RssLimitMb = 0;
    int MallocLimitMb = 0;
    bool DoCrossOver = true;
+diff -ruNp libfuzzer/FuzzerUtil.h b/libfuzzer/FuzzerUtil.h
+--- libfuzzer/FuzzerUtil.h
++++ b/libfuzzer/FuzzerUtil.h
+@@ -59,6 +59,34 @@ size_t GetPeakRSSMb();
+ int ExecuteCommand(const Command &Cmd);
+ bool ExecuteCommand(const Command &Cmd, std::string *CmdOutput);
+ 
++// bolero: A test can exit successfully before reaching libFuzzer.
++// Create a BoleroEntry before launching a worker and call entered() after
++// it exits. On POSIX, the driver writes one byte to an inherited pipe.
++// Waiting for EOF could block if a descendant still holds the pipe open.
++#if LIBFUZZER_POSIX
++class BoleroEntry {
++public:
++  explicit BoleroEntry(Command *Cmd);
++  ~BoleroEntry();
++  BoleroEntry(const BoleroEntry &) = delete;
++  BoleroEntry &operator=(const BoleroEntry &) = delete;
++  // Log an error and return false if the worker never confirmed entry.
++  bool entered() const;
++
++private:
++  int Fds[2];
++};
++// Called by the child on entry to the libFuzzer driver.
++void BoleroConfirmEntry();
++#else
++class BoleroEntry {
++public:
++  explicit BoleroEntry(Command *) {}
++  bool entered() const { return true; }
++};
++inline void BoleroConfirmEntry() {}
++#endif
++
+ // Fuchsia does not have popen/pclose.
+ FILE *OpenProcessPipe(const char *Command, const char *Mode);
+ int CloseProcessPipe(FILE *F);
+diff -ruNp libfuzzer/FuzzerUtilLinux.cpp b/libfuzzer/FuzzerUtilLinux.cpp
+--- libfuzzer/FuzzerUtilLinux.cpp
++++ b/libfuzzer/FuzzerUtilLinux.cpp
+@@ -11,21 +11,136 @@
+ #if LIBFUZZER_LINUX || LIBFUZZER_NETBSD || LIBFUZZER_FREEBSD ||                \
+     LIBFUZZER_EMSCRIPTEN
+ #include "FuzzerCommand.h"
++#include "FuzzerIO.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <mutex>
++#include <signal.h>
++#include <spawn.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
+ 
++extern char **environ;
++
+ namespace fuzzer {
+ 
++// Match system(3) while waiting for children. Signal dispositions are
++// process-wide, so the first waiter ignores SIGINT and SIGQUIT and the last
++// restores the original handlers.
++class IgnoreInterrupts {
++public:
++  IgnoreInterrupts() {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    if (Waiting++)
++      return;
++    struct sigaction Ignore = {};
++    Ignore.sa_handler = SIG_IGN;
++    sigaction(SIGINT, &Ignore, &OldInt);
++    sigaction(SIGQUIT, &Ignore, &OldQuit);
++  }
++  ~IgnoreInterrupts() {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    if (--Waiting)
++      return;
++    sigaction(SIGINT, &OldInt, nullptr);
++    sigaction(SIGQUIT, &OldQuit, nullptr);
++  }
++  // Reset signals in the child unless the parent already ignored them
++  // before the first wait.
++  sigset_t childDefaults() const {
++    sigset_t Set;
++    sigemptyset(&Set);
++    if (!isIgnored(OldInt))
++      sigaddset(&Set, SIGINT);
++    if (!isIgnored(OldQuit))
++      sigaddset(&Set, SIGQUIT);
++    return Set;
++  }
++
++private:
++  static bool isIgnored(const struct sigaction &Action) {
++    return !(Action.sa_flags & SA_SIGINFO) && Action.sa_handler == SIG_IGN;
++  }
++  static std::mutex Mutex;
++  static int Waiting;
++  static struct sigaction OldInt, OldQuit;
++};
++std::mutex IgnoreInterrupts::Mutex;
++int IgnoreInterrupts::Waiting = 0;
++struct sigaction IgnoreInterrupts::OldInt, IgnoreInterrupts::OldQuit;
++
++// Spawn directly so workers can run in minimal VM guests without a shell.
++// Return the child's exit code, the raw wait status for abnormal termination,
++// or 127 if setup, spawn or wait fails.
+ int ExecuteCommand(const Command &Cmd) {
+-  std::string CmdLine = Cmd.toString();
+-  int exit_code = system(CmdLine.c_str());
+-  if (WIFEXITED(exit_code))
+-    return WEXITSTATUS(exit_code);
+-  return exit_code;
++  auto Argv = Cmd.programArguments();
++  if (Argv.empty())
++    return 127;
++  auto Overrides = Cmd.programEnvironment();
++  std::vector<std::string> Env;
++  for (char **Var = environ; Var && *Var; ++Var) {
++    std::string Entry(*Var);
++    std::string Name = Entry.substr(0, Entry.find('='));
++    bool Overridden = false;
++    for (auto &Override : Overrides)
++      Overridden |= Override.first == Name;
++    if (!Overridden)
++      Env.push_back(Entry);
++  }
++  for (auto &Override : Overrides)
++    Env.push_back(Override.first + "=" + Override.second);
++
++  std::vector<char *> ArgvPtrs, EnvPtrs;
++  for (auto &Arg : Argv)
++    ArgvPtrs.push_back(const_cast<char *>(Arg.c_str()));
++  ArgvPtrs.push_back(nullptr);
++  for (auto &Var : Env)
++    EnvPtrs.push_back(const_cast<char *>(Var.c_str()));
++  EnvPtrs.push_back(nullptr);
++
++  posix_spawn_file_actions_t Actions;
++  if (posix_spawn_file_actions_init(&Actions))
++    return 127;
++  posix_spawnattr_t Attributes;
++  if (posix_spawnattr_init(&Attributes)) {
++    posix_spawn_file_actions_destroy(&Actions);
++    return 127;
++  }
++  IgnoreInterrupts Ignored;
++  sigset_t Defaults = Ignored.childDefaults();
++  int Err = posix_spawnattr_setsigdefault(&Attributes, &Defaults);
++  if (!Err)
++    Err = posix_spawnattr_setflags(&Attributes, POSIX_SPAWN_SETSIGDEF);
++  if (!Err && Cmd.hasOutputFile())
++    Err = posix_spawn_file_actions_addopen(&Actions, STDOUT_FILENO,
++                                           Cmd.getOutputFile().c_str(),
++                                           O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (!Err && Cmd.isOutAndErrCombined())
++    Err = posix_spawn_file_actions_adddup2(&Actions, STDOUT_FILENO,
++                                           STDERR_FILENO);
++  pid_t Pid;
++  if (!Err)
++    Err = posix_spawnp(&Pid, Argv[0].c_str(), &Actions, &Attributes,
++                       ArgvPtrs.data(), EnvPtrs.data());
++  posix_spawnattr_destroy(&Attributes);
++  posix_spawn_file_actions_destroy(&Actions);
++  if (Err) {
++    Printf("ERROR: could not start %s: %s\n", Argv[0].c_str(), strerror(Err));
++    return 127;
++  }
++  int Status;
++  while (waitpid(Pid, &Status, 0) < 0) {
++    if (errno != EINTR)
++      return 127;
++  }
++  if (WIFEXITED(Status))
++    return WEXITSTATUS(Status);
++  return Status;
+ }
+ 
+ void DiscardOutput(int Fd) {
+diff -ruNp libfuzzer/FuzzerUtilPosix.cpp b/libfuzzer/FuzzerUtilPosix.cpp
+--- libfuzzer/FuzzerUtilPosix.cpp
++++ b/libfuzzer/FuzzerUtilPosix.cpp
+@@ -9,6 +9,7 @@
+ //===----------------------------------------------------------------------===//
+ #include "FuzzerPlatform.h"
+ #if LIBFUZZER_POSIX
++#include "FuzzerCommand.h"
+ #include "FuzzerIO.h"
+ #include "FuzzerInternal.h"
+ #include "FuzzerTracePC.h"
+@@ -16,11 +17,13 @@
+ #include <chrono>
+ #include <cstring>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <iomanip>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/resource.h>
++#include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+@@ -103,6 +106,60 @@ bool ExecuteCommand(const Command &Cmd,
+   return pclose(Pipe) == 0;
+ }
+ 
++// Pass the inode with the descriptor so the child can detect a descriptor
++// that was closed and reused before libFuzzer started.
++static const char *const kBoleroEntryVar = "__BOLERO_LIBFUZZER_ENTRY";
++
++BoleroEntry::BoleroEntry(Command *Cmd) {
++  struct stat St;
++  if (pipe(Fds)) {
++    Printf("ERROR: bolero: could not create a pipe: %s\n", strerror(errno));
++    exit(1);
++  }
++  fcntl(Fds[0], F_SETFD, FD_CLOEXEC);
++  fcntl(Fds[0], F_SETFL, O_NONBLOCK);
++  fstat(Fds[1], &St);
++  Cmd->setVariable(kBoleroEntryVar,
++                   std::to_string(Fds[1]) + ":" +
++                       std::to_string((unsigned long long)St.st_ino));
++}
++
++BoleroEntry::~BoleroEntry() {
++  close(Fds[0]);
++  close(Fds[1]);
++}
++
++bool BoleroEntry::entered() const {
++  char Byte;
++  ssize_t N;
++  do
++    N = read(Fds[0], &Byte, 1);
++  while (N < 0 && errno == EINTR);
++  if (N != 1)
++    Printf("ERROR: bolero: this binary was started again, but did not get to "
++           "the fuzz target\n");
++  return N == 1;
++}
++
++void BoleroConfirmEntry() {
++  const char *Var = getenv(kBoleroEntryVar);
++  if (!Var)
++    return;
++  int Fd;
++  unsigned long long Inode;
++  struct stat St;
++  if (sscanf(Var, "%d:%llu", &Fd, &Inode) == 2 && !fstat(Fd, &St) &&
++      S_ISFIFO(St.st_mode) && (unsigned long long)St.st_ino == Inode) {
++    ssize_t N;
++    do
++      N = write(Fd, "", 1);
++    while (N < 0 && errno == EINTR);
++    close(Fd);
++  }
++  // Prevent descendants from confirming entry on behalf of this worker.
++  unsetenv(kBoleroEntryVar);
++}
++
+ void SetTimer(int Seconds) {
+   struct itimerval T {
+     {Seconds, 0}, { Seconds, 0 }

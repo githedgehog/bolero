@@ -11,6 +11,11 @@
 //! a [`Report`], which [`Report::publish`] prints a warning for, if the run
 //! warrants one, and writes as JSON to the file named by [`REPORT_ENV`].
 //!
+//! Periodic [`Recorder::checkpoint`] reports preserve progress if a run crashes
+//! or times out. They carry `final: false` until the final report replaces them.
+//! File replacement is normally atomic. The in-place fallback described in
+//! [`Report::write_to`] can expose partial JSON.
+//!
 //! Engines that cannot watch progress from inside the test process (AFL and
 //! honggfuzz keep their counters in a separate fuzzer process) simply never
 //! create a recorder, and so publish nothing.  Tooling reads a missing report
@@ -31,7 +36,17 @@
 
 use core::fmt::{self, Write as _};
 
-/// Set this to a file path to get each run's [`Report`] as JSON.
+/// Set this to the destination for JSON reports.
+///
+/// Reopen the path to read each update. Writers normally replace the file
+/// atomically. Workers sharing a path publish independent reports, so the
+/// last replacement wins.
+///
+/// Pipes and streams such as `/dev/stdout` receive only the final report.
+///
+/// An interrupted write can leave a sibling file named
+/// `<name>.<pid>-<n>.partial`. Long filenames use `report` as the prefix.
+/// The engine leaves cleanup to the caller.
 pub const REPORT_ENV: &str = "BOLERO_REPORT";
 
 /// When a run's edge coverage counts as having stopped growing.
@@ -186,6 +201,26 @@ impl Recorder {
         }
     }
 
+    /// Snapshot progress without modifying the recorder. Before
+    /// [`start`](Self::start), use `now` as the start and set `seeding`.
+    pub fn checkpoint(&self, now: &Snapshot, totals: Totals) -> Report {
+        let mut trajectory = self.trajectory.clone();
+        if trajectory.last() != Some(&Point::from(now)) {
+            trajectory.push(now.into());
+        }
+        let mut report = Report::new(
+            self.engine,
+            self.target.clone(),
+            self.start.unwrap_or(*now),
+            *now,
+            trajectory,
+            totals,
+        );
+        report.is_final = false;
+        report.seeding = self.start.is_none();
+        report
+    }
+
     /// The run is over.  A recorder that was never started treats the end as
     /// the start, so a report is still produced.
     pub fn finish(&mut self, end: &Snapshot, totals: Totals) -> Report {
@@ -237,7 +272,7 @@ pub struct Gain {
     pub micros: u64,
 }
 
-/// Everything known about a finished run.
+/// A snapshot of an ongoing or completed run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub engine: &'static str,
@@ -251,7 +286,65 @@ pub struct Report {
     pub totals: Totals,
     pub last_edge_gain: Option<Gain>,
     pub last_feature_gain: Option<Gain>,
+    /// Coverage assessment at the time of this report.
     pub verdict: Verdict,
+    /// True for a completed run. A checkpoint can outlive the process
+    /// if the run crashes or is killed.
+    pub is_final: bool,
+    /// The run was still replaying its seed corpus.
+    pub seeding: bool,
+}
+
+/// A path that refers to an open file descriptor.
+#[cfg(all(unix, not(kani)))]
+enum Stream {
+    /// A descriptor owned by this process.
+    Own(std::os::fd::RawFd),
+    /// A descriptor from another process, accessed via `/proc/<pid>/fd`.
+    Other,
+}
+
+#[cfg(all(unix, not(kani)))]
+impl Stream {
+    fn named_by(path: &std::path::Path) -> Option<Self> {
+        let path = path.to_str()?;
+        let (own, fd) = match path {
+            "/dev/stdout" => (true, "1"),
+            "/dev/stderr" => (true, "2"),
+            _ => match path.strip_prefix("/dev/fd/") {
+                Some(fd) => (true, fd),
+                None => {
+                    let (process, fd) = path.strip_prefix("/proc/")?.split_once("/fd/")?;
+                    let own = matches!(process, "self" | "thread-self")
+                        || process.parse() == Ok(std::process::id());
+                    (own, fd)
+                }
+            },
+        };
+        let fd = fd.parse().ok().filter(|fd| *fd >= 0)?;
+        Some(if own { Self::Own(fd) } else { Self::Other })
+    }
+
+    /// Duplicate local descriptors to share the current offset. Reopening
+    /// redirected stdout could overwrite earlier output. Append when the
+    /// descriptor belongs to another process.
+    fn open(&self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        extern "C" {
+            fn dup(fd: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        let Self::Own(fd) = *self else {
+            return std::fs::File::options().append(true).open(path);
+        };
+        // Not `BorrowedFd`, which may only name an open descriptor.
+        // SAFETY: `dup` takes any number, and fails if it names no open file.
+        let copy = unsafe { dup(fd) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: just opened, and nothing else has it.
+        let copy = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(copy) };
+        Ok(copy.into())
+    }
 }
 
 impl Report {
@@ -283,6 +376,8 @@ impl Report {
             last_edge_gain,
             last_feature_gain,
             verdict,
+            is_final: true,
+            seeding: false,
         }
     }
 
@@ -359,22 +454,98 @@ impl Report {
         }
     }
 
-    /// Prints the warning, if any, and writes the report to the file named by
-    /// [`REPORT_ENV`], if set.  A report is a diagnostic: failing to write one
-    /// warns and carries on.
+    /// Publish a checkpoint or final report if [`REPORT_ENV`] is set.
+    /// Only final reports emit coverage warnings. Write errors produce
+    /// a warning and the run continues.
+    ///
+    /// Kani proofs exclude environment and file access.
+    #[cfg(not(kani))]
     pub fn publish(&self) {
-        if let Some(warning) = self.warning() {
-            eprintln!("{warning}");
+        use core::sync::atomic::{AtomicBool, Ordering};
+        if self.is_final {
+            if let Some(warning) = self.warning() {
+                eprintln!("{warning}");
+            }
         }
         let Some(path) = std::env::var_os(REPORT_ENV) else {
             return;
         };
-        if let Err(error) = std::fs::write(&path, self.to_json() + "\n") {
+        let path = std::path::Path::new(&path);
+        if let Err(error) = self.write_to(path) {
+            // Warn on the first failed checkpoint and any failed final write.
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if WARNED.swap(true, Ordering::Relaxed) && !self.is_final {
+                return;
+            }
             eprintln!(
                 "WARNING: bolero: could not write the report to {}: {error}",
-                std::path::Path::new(&path).display()
+                path.display()
             );
         }
+    }
+
+    /// Write JSON to `path`, following symlinks to their destination.
+    ///
+    /// Normally a unique sibling file replaces the destination atomically.
+    /// If replacement is unavailable, an in-place write may expose partial
+    /// JSON. Pipes and streams such as `/dev/stdout` receive direct writes.
+    /// Skip checkpoints for these destinations because reopening a pipe
+    /// after its reader exits can block indefinitely.
+    #[cfg(not(kani))]
+    pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let text = self.to_json() + "\n";
+        let mut path = path.to_path_buf();
+        let mut links = 0;
+        loop {
+            #[cfg(unix)]
+            if let Some(stream) = Stream::named_by(&path) {
+                if !self.is_final {
+                    return Ok(());
+                }
+                // What the process has printed so far comes first.
+                let _ = std::io::stdout().flush();
+                return stream.open(&path)?.write_all(text.as_bytes());
+            }
+            let Ok(there) = std::fs::symlink_metadata(&path) else {
+                break;
+            };
+            if !there.is_symlink() {
+                break;
+            }
+            #[cfg(unix)]
+            if is_anothers_in_shared_dir(&there, &path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "a symbolic link that someone else put into a shared directory",
+                ));
+            }
+            let target = std::fs::read_link(&path)?;
+            // Match Linux's 40-link limit. Stop before a rename could
+            // replace a link in a cycle.
+            links += 1;
+            if links > 40 {
+                return Err(std::io::Error::other("too many levels of symbolic links"));
+            }
+            path = match path.parent() {
+                Some(dir) => dir.join(target),
+                None => target,
+            };
+        }
+        if let Ok(there) = std::fs::metadata(&path) {
+            if there.is_dir() {
+                return Err(std::io::ErrorKind::IsADirectory.into());
+            }
+            if !there.is_file() {
+                if !self.is_final {
+                    return Ok(());
+                }
+                // Open with O_CREAT so Linux applies its FIFO ownership checks
+                // in shared directories.
+                return std::fs::write(path, text);
+            }
+        }
+        replace_file(&path, text.as_bytes())
     }
 
     /// The report as one JSON object.
@@ -390,10 +561,15 @@ impl Report {
     }
 
     fn write_json(&self, out: &mut String) -> fmt::Result {
-        write!(out, "{{\"schema\":2,\"engine\":")?;
+        write!(out, "{{\"schema\":3,\"engine\":")?;
         write_json_str(out, self.engine)?;
         write!(out, ",\"target\":")?;
         write_json_str(out, &self.target)?;
+        write!(
+            out,
+            ",\"final\":{},\"seeding\":{}",
+            self.is_final, self.seeding
+        )?;
         let t = &self.totals;
         write!(
             out,
@@ -451,6 +627,123 @@ impl Report {
         }
         out.push_str("]}}");
         Ok(())
+    }
+}
+
+/// Check symlink ownership before manually resolving a link.
+///
+/// Linux's `fs.protected_symlinks` check applies when following a link.
+/// Reading the link and opening its target separately bypasses that check,
+/// so apply the ownership rule here.
+#[cfg(all(unix, not(kani)))]
+fn is_anothers_in_shared_dir(link: &std::fs::Metadata, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    };
+    // SAFETY: it takes nothing and always succeeds.
+    let user = unsafe { geteuid() };
+    std::fs::metadata(dir).map_or(true, |dir| {
+        is_anothers(link.uid(), user, dir.uid(), dir.mode())
+    })
+}
+
+/// In a sticky, world-writable directory, reject links owned by anyone
+/// other than the current user or the directory owner.
+#[cfg(all(unix, not(kani)))]
+fn is_anothers(owner: u32, user: u32, dir_owner: u32, dir_mode: u32) -> bool {
+    const STICKY_AND_WRITABLE_BY_ALL: u32 = 0o1002;
+    dir_mode & STICKY_AND_WRITABLE_BY_ALL == STICKY_AND_WRITABLE_BY_ALL
+        && owner != user
+        && owner != dir_owner
+}
+
+/// Replace `path` atomically when possible, preserving ownership and mode.
+///
+/// A writable file may be on a mount point, in a read-only directory, or
+/// owned by a user outside the current namespace. In those cases, writing
+/// in place can expose partial JSON to readers or leave it after a crash.
+#[cfg(not(kani))]
+fn replace_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let overwrite = |error| {
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            // Preserve the original replacement error for diagnostics.
+            .map_err(|_| error)?;
+        file.write_all(contents)
+    };
+    let fall_back = |error| match is_full(&error) {
+        true => Err(error),
+        false => overwrite(error),
+    };
+    let (mut file, partial) = match create_partial(path) {
+        Ok(created) => created,
+        Err(error) => return fall_back(error),
+    };
+    let discard = |error| {
+        let _ = std::fs::remove_file(&partial);
+        error
+    };
+    if let Err(error) = resemble(&file, path) {
+        return fall_back(discard(error));
+    }
+    // If the temporary write fails, leave the previous report intact.
+    if let Err(error) = file.write_all(contents) {
+        return Err(discard(error));
+    }
+    std::fs::rename(&partial, path).or_else(|error| fall_back(discard(error)))
+}
+
+/// Avoid truncating the previous report when a space or quota error
+/// prevents atomic replacement.
+#[cfg(not(kani))]
+fn is_full(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(error.kind(), StorageFull | QuotaExceeded)
+}
+
+/// Copy ownership and permissions from `path` if it exists.
+#[cfg(not(kani))]
+fn resemble(file: &std::fs::File, path: &std::path::Path) -> std::io::Result<()> {
+    let Ok(old) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{fchown, MetadataExt};
+        let new = file.metadata()?;
+        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+            fchown(file, Some(old.uid()), Some(old.gid()))?;
+        }
+    }
+    file.set_permissions(old.permissions())
+}
+
+/// Exclusively create a sibling file for this write. Workers sharing a
+/// report path must never write through the same temporary file. Use a
+/// short prefix for long names to leave room for the PID and counter.
+#[cfg(not(kani))]
+fn create_partial(path: &std::path::Path) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let name = path.file_name().filter(|name| name.len() <= 100);
+    let name = name.unwrap_or("report".as_ref());
+    let mut n = 0;
+    loop {
+        let mut partial = name.to_owned();
+        partial.push(format!(".{}-{n}.partial", std::process::id()));
+        let partial = path.with_file_name(partial);
+        match std::fs::File::create_new(&partial) {
+            // Another writer or a previous process with this PID used the name.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            created => return created.map(|file| (file, partial)),
+        }
     }
 }
 
@@ -740,6 +1033,255 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_judges_the_run_so_far_and_changes_nothing() {
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder.progress(&snap(1_000, 1, 60, 90));
+        let so_far = recorder.checkpoint(&snap(1_200, 2, 60, 90), totals());
+        assert!(!so_far.is_final);
+        assert!(!so_far.seeding);
+        assert_eq!(so_far.fuzz_runs(), 1_200);
+        assert_eq!(so_far.verdict, Verdict::Discovering);
+        assert_eq!(so_far.trajectory.len(), 3);
+        assert!(so_far
+            .to_json()
+            .contains(r#""final":false,"seeding":false"#));
+        // The checkpoint's end point is not kept: the final report has the
+        // curve it would have had without one.
+        let end = recorder.finish(&snap(10_000, 60, 60, 90), totals());
+        assert!(end.is_final);
+        assert_eq!(end.verdict, Verdict::Plateaued);
+        let runs: Vec<_> = end.trajectory.iter().map(|p| p.runs).collect();
+        assert_eq!(runs, [0, 1_000, 10_000]);
+    }
+
+    #[test]
+    fn a_checkpoint_before_the_start_is_seeding() {
+        let recorder = Recorder::new("test", "crate::prop".into());
+        let seeding = recorder.checkpoint(&snap(500, 3, 40, 70), totals());
+        assert!(seeding.seeding);
+        assert!(!seeding.is_final);
+        assert_eq!(seeding.fuzz_runs(), 0);
+        assert_eq!(seeding.verdict, Verdict::Inconclusive);
+        assert_eq!(seeding.start.runs, 500);
+    }
+
+    #[test]
+    fn a_report_replaces_the_last_one_whole() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        let mut recorder = Recorder::new("test", "crate::prop".into());
+        recorder.start(&snap(0, 0, 50, 80));
+        recorder
+            .checkpoint(&snap(100, 1, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":false"#));
+        recorder
+            .finish(&snap(10_000, 60, 50, 80), totals())
+            .write_to(&path)
+            .unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""final":true"#));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_report_goes_where_its_path_leads() {
+        use std::{io::Write, os::fd::AsRawFd, os::unix::fs::symlink, path::Path};
+        let dir = std::env::temp_dir().join(format!("bolero-report-to-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+        let json = report.to_json();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        // Check for stale bytes and leftover temporary files.
+        std::fs::write(dir.join("report.json"), "x".repeat(json.len() * 2)).unwrap();
+        report.write_to(&dir.join("report.json")).unwrap();
+        assert_eq!(read("report.json"), format!("{json}\n"));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        // Preserve a relative symlink even when its target does not exist yet.
+        symlink("later.json", dir.join("link.json")).unwrap();
+        for _ in 0..2 {
+            report.write_to(&dir.join("link.json")).unwrap();
+            assert!(dir.join("link.json").is_symlink());
+            assert_eq!(read("later.json"), format!("{json}\n"));
+        }
+        // Writes through a redirected stream share its file offset.
+        let mut stream = std::fs::File::create(dir.join("log")).unwrap();
+        let fd = format!("/dev/fd/{}", stream.as_raw_fd());
+        stream.write_all(b"before\n").unwrap();
+        report.write_to(Path::new(&fd)).unwrap();
+        stream.write_all(b"between\n").unwrap();
+        report.write_to(Path::new(&fd)).unwrap();
+        assert_eq!(read("log"), format!("before\n{json}\nbetween\n{json}\n"));
+        // Checkpoints must leave the stream unchanged.
+        let mut so_far = report.clone();
+        so_far.is_final = false;
+        so_far.write_to(Path::new(&fd)).unwrap();
+        // Validate the destination even for checkpoints.
+        assert!(so_far.write_to(&dir).is_err());
+        assert_eq!(read("log"), format!("before\n{json}\nbetween\n{json}\n"));
+        // A link to itself leads nowhere, and stays too.
+        symlink("loop.json", dir.join("loop.json")).unwrap();
+        assert!(report.write_to(&dir.join("loop.json")).is_err());
+        assert!(dir.join("loop.json").is_symlink());
+        // Exercise local and remote descriptors through /proc.
+        for process in ["self".into(), std::process::id().to_string()] {
+            let before = read("log");
+            let fd = format!("/proc/{process}/fd/{}", stream.as_raw_fd());
+            if Path::new(&fd).exists() {
+                report.write_to(Path::new(&fd)).unwrap();
+                assert_eq!(read("log"), format!("{before}{json}\n"));
+            }
+        }
+        let mut other = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(stream.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let before = read("log");
+        let fd = format!("/proc/{}/fd/1", other.id());
+        if Path::new(&fd).exists() {
+            report.write_to(Path::new(&fd)).unwrap();
+            assert_eq!(read("log"), format!("{before}{json}\n"));
+        }
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        // Device writes need no temporary file.
+        report.write_to(Path::new("/dev/null")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_report_keeps_the_permissions_of_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bolero-report-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        let report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, mode(0o600)).unwrap();
+        report.write_to(&path).unwrap();
+        let now = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(now & 0o777, 0o600);
+        // A read-only directory can still contain a writable report.
+        std::fs::write(&path, "x".repeat(10_000)).unwrap();
+        std::fs::set_permissions(&dir, mode(0o500)).unwrap();
+        let written = report.write_to(&path);
+        std::fs::set_permissions(&dir, mode(0o700)).unwrap();
+        written.unwrap();
+        let read = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read, report.to_json() + "\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_report_whose_name_leaves_no_room_for_another_is_written() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x".repeat(250));
+        let report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+        for _ in 0..2 {
+            report.write_to(&path).unwrap();
+            let read = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(read, report.to_json() + "\n");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn anothers_link_in_a_shared_directory_is_not_followed() {
+        let (me, other, root) = (1000, 1001, 0);
+        assert!(is_anothers(other, me, root, 0o41777));
+        assert!(is_anothers(other, root, root, 0o41777));
+        assert!(!is_anothers(me, me, root, 0o41777));
+        assert!(!is_anothers(root, me, root, 0o41777));
+        // The ownership rule requires both the sticky bit and world write access.
+        assert!(!is_anothers(other, me, other, 0o40755));
+        assert!(!is_anothers(other, me, root, 0o40777));
+    }
+
+    #[test]
+    fn a_directory_is_not_a_report() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+        for path in [&dir, std::path::Path::new("/")] {
+            let error = report.write_to(path).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_full_disk_spares_the_last_report() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_full(&ErrorKind::StorageFull.into()));
+        assert!(is_full(&ErrorKind::QuotaExceeded.into()));
+        assert!(!is_full(&ErrorKind::PermissionDenied.into()));
+        // For an owner that is not mapped in this user namespace.
+        assert!(!is_full(&ErrorKind::InvalidInput.into()));
+        assert!(!is_full(&Error::other("anything else")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_closed_descriptor_is_an_error() {
+        let report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+        let closed = std::path::Path::new("/dev/fd/987654");
+        assert!(report.write_to(closed).is_err());
+    }
+
+    #[test]
+    fn reports_written_at_once_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("bolero-report-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        // Simulate a stale temporary file after PID reuse.
+        let left = format!("report.json.{}-0.partial", std::process::id());
+        std::fs::write(dir.join(&left), "left").unwrap();
+        // Different lengths expose overlapping writes.
+        let reports: Vec<_> = (0..8)
+            .map(|i| {
+                let mut report = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
+                report.target = "x".repeat(i * 5_000);
+                report
+            })
+            .collect();
+        let whole: Vec<_> = reports.iter().map(|r| r.to_json() + "\n").collect();
+        reports[0].write_to(&path).unwrap();
+        std::thread::scope(|scope| {
+            for report in &reports {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        report.write_to(&path).unwrap();
+                        let read = std::fs::read_to_string(&path).unwrap();
+                        assert!(whole.contains(&read), "{} bytes", read.len());
+                    }
+                });
+            }
+        });
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["report.json", &left]);
+        assert_eq!(std::fs::read_to_string(dir.join(&left)).unwrap(), "left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn json_shape() {
         let mut r = run(&[snap(0, 0, 50, 80), snap(10_000, 60, 50, 80)]);
         r.target = "a\"b\\c\n".into();
@@ -748,7 +1290,7 @@ mod tests {
         let json = r.to_json();
         assert!(
             json.starts_with(
-                r#"{"schema":2,"engine":"test","target":"a\"b\\c\u000a","verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
+                r#"{"schema":3,"engine":"test","target":"a\"b\\c\u000a","final":true,"seeding":false,"verdict":"plateaued","max_time_secs":null,"max_runs":null,"#
             ),
             "{json}"
         );

@@ -14,8 +14,10 @@
 
 #include "FuzzerDefs.h"
 #include "FuzzerIO.h"
+#include "FuzzerPlatform.h"
 
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,12 +40,13 @@ public:
 
   explicit Command(const Command &Other)
       : Args(Other.Args), CombinedOutAndErr(Other.CombinedOutAndErr),
-        OutputFile(Other.OutputFile) {}
+        OutputFile(Other.OutputFile), ExtraEnv(Other.ExtraEnv) {}
 
   Command &operator=(const Command &Other) {
     Args = Other.Args;
     CombinedOutAndErr = Other.CombinedOutAndErr;
     OutputFile = Other.OutputFile;
+    ExtraEnv = Other.ExtraEnv;
     return *this;
   }
 
@@ -135,42 +138,99 @@ public:
   // Sets whether to redirect the command's stderr to its stdout.
   void combineOutAndErr(bool combine = true) { CombinedOutAndErr = combine; }
 
-  // Returns a string representation of the command.  On many systems this will
-  // be the equivalent command line.
+  // bolero: sets a variable for the relaunched program only.
+  void setVariable(const std::string &Name, const std::string &Value) {
+    for (auto &Var : ExtraEnv)
+      if (Var.first == Name) {
+        Var.second = Value;
+        return;
+      }
+    ExtraEnv.push_back({Name, Value});
+  }
+
+  // bolero: the test binary reads libFuzzer flags from
+  // BOLERO_LIBFUZZER_ARGS. Reserve argv for libtest arguments.
+
+  // Pass --include-ignored with --exact so explicitly selected ignored
+  // tests also run in the child.
+  std::vector<std::string> programArguments() const {
+    std::vector<std::string> Argv;
+    if (Args.empty())
+      return Argv;
+    Argv.push_back(Args[0]);
+    if (const char *TestName = harnessedTestName()) {
+      Argv.insert(Argv.end(), {TestName, "--exact", "--include-ignored",
+                               "--nocapture", "--quiet", "--test-threads",
+                               "1"});
+    }
+    return Argv;
+  }
+
+  // Environment overrides for the child process.
+  std::vector<std::pair<std::string, std::string>> programEnvironment() const {
+    std::vector<std::pair<std::string, std::string>> Env(ExtraEnv);
+    if (const char *TestName = harnessedTestName()) {
+      Env.push_back({"BOLERO_LIBTEST_HARNESS", "1"});
+      Env.push_back({"BOLERO_TEST_NAME", TestName});
+    }
+    // If any argument contains a space, prefix every argument with an
+    // ASCII unit separator so the child can reconstruct the boundaries.
+    bool Spaces = false;
+    for (size_t i = 1; i < Args.size(); ++i)
+      Spaces |= Args[i].find(' ') != std::string::npos;
+    std::string Flags;
+    for (size_t i = 1; i < Args.size(); ++i) {
+      if (Spaces)
+        Flags += "\x1f";
+      else if (i > 1)
+        Flags += " ";
+      Flags += Args[i];
+    }
+    Env.push_back({"BOLERO_LIBFUZZER_ARGS", Flags});
+    return Env;
+  }
+
+  // Render the command for logging and shell execution. On Linux only
+  // -minimize_crash uses the shell, via popen.
   std::string toString() const {
     std::stringstream SS;
-    auto test_name = std::getenv("BOLERO_TEST_NAME");
-    auto libtest_harness = std::getenv("BOLERO_LIBTEST_HARNESS");
-    auto args = getArguments();
-
     SS << "env";
-
-    if (libtest_harness) {
-      SS << " BOLERO_LIBTEST_HARNESS=1 BOLERO_TEST_NAME=\"" << test_name << "\"";
-    }
-
-    SS << " BOLERO_LIBFUZZER_ARGS=\"";
-    if (args.size() > 1)
-      SS << args[1];
-    for (unsigned i = 2; i < args.size(); ++i)
-      SS << " " << args[i];
-    SS << "\"";
-
-    SS << " " << args[0];
-
-    if (libtest_harness) {
-      SS << " " << test_name << " --exact --nocapture --quiet --test-threads 1";
-    }
-
+    for (auto &Var : programEnvironment())
+      SS << " " << Var.first << "=" << quoted(Var.second);
+    for (auto &Arg : programArguments())
+      SS << " " << quoted(Arg);
     if (hasOutputFile())
-      SS << " >" << getOutputFile();
+      SS << " >" << quoted(getOutputFile());
     if (isOutAndErrCombined())
       SS << " 2>&1";
-
     return SS.str();
   }
 
 private:
+  // Quote each argument separately to preserve literal input paths.
+  static std::string quoted(const std::string &Word) {
+#if LIBFUZZER_WINDOWS
+    return "\"" + Word + "\"";
+#else
+    std::string Quoted = "'";
+    for (char C : Word)
+      if (C == '\'')
+        Quoted += "'\\''";
+      else
+        Quoted += C;
+    return Quoted + "'";
+#endif
+  }
+
+  // The test a libtest-harnessed target relaunches, or null.
+  static const char *harnessedTestName() {
+    const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
+    if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
+      return nullptr;
+    const char *TestName = std::getenv("BOLERO_TEST_NAME");
+    return TestName && *TestName ? TestName : nullptr;
+  }
+
   Command(Command &&Other) = delete;
   Command &operator=(Command &&Other) = delete;
 
@@ -190,6 +250,9 @@ private:
 
   // If not empty, stdout is redirected to the named file.
   std::string OutputFile;
+
+  // bolero: variables for the relaunched program only.
+  std::vector<std::pair<std::string, std::string>> ExtraEnv;
 };
 
 } // namespace fuzzer

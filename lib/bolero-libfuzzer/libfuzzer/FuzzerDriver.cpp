@@ -240,8 +240,9 @@ static void WorkerThread(const Command &BaseCmd, std::atomic<unsigned> *Counter,
       std::string CommandLine = Cmd.toString();
       Printf("%s\n", CommandLine.c_str());
     }
+    BoleroEntry Entry(&Cmd);
     int ExitCode = ExecuteCommand(Cmd);
-    if (ExitCode != 0)
+    if (!Entry.entered() || ExitCode != 0)
       *HasErrors = true;
     std::lock_guard<std::mutex> Lock(Mu);
     Printf("================== Job %u exited with exit code %d ============\n",
@@ -387,8 +388,12 @@ int CleanseCrashInput(const std::vector<std::string> &Args,
       for (auto NewByte : ReplacementBytes) {
         U[Idx] = NewByte;
         WriteToFile(U, TmpFilePath);
+        BoleroEntry Entry(&Cmd);
         auto ExitCode = ExecuteCommand(Cmd);
         RemoveFile(TmpFilePath);
+        // bolero: A startup failure cannot confirm an input crash.
+        if (!Entry.entered())
+          exit(1);
         if (!ExitCode) {
           U[Idx] = OriginalByte;
         } else {
@@ -436,7 +441,13 @@ int MinimizeCrashInput(const std::vector<std::string> &Args,
 
     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
     std::string CmdOutput;
+    BoleroEntry Entry(&Cmd);
     bool Success = ExecuteCommand(Cmd, &CmdOutput);
+    // bolero: A startup failure cannot confirm an input crash.
+    if (!Entry.entered()) {
+      Printf("%s", CmdOutput.c_str());
+      exit(1);
+    }
     if (Success) {
       Printf("ERROR: the input %s did not crash\n", CurrentFilePath.c_str());
       exit(1);
@@ -456,8 +467,11 @@ int MinimizeCrashInput(const std::vector<std::string> &Args,
     Cmd.addFlag("exact_artifact_path", ArtifactPath);
     Printf("CRASH_MIN: executing: %s\n", Cmd.toString().c_str());
     CmdOutput.clear();
+    BoleroEntry InternalEntry(&Cmd);
     Success = ExecuteCommand(Cmd, &CmdOutput);
     Printf("%s", CmdOutput.c_str());
+    if (!InternalEntry.entered())
+      exit(1);
     if (Success) {
       if (Flags.exact_artifact_path) {
         CurrentFilePath = Flags.exact_artifact_path;
@@ -520,15 +534,44 @@ void Merge(Fuzzer *F, FuzzingOptions &Options,
   std::sort(NewCorpus.begin(), NewCorpus.end());
 
   std::string CFPath = CFPathOrNull ? CFPathOrNull : TempPath("Merge", ".txt");
+  // bolero: Discard stale temporary control files left by earlier merges
+  // with the same PID. Preserve user-specified files for resumption.
+  if (!CFPathOrNull)
+    RemoveFile(CFPath);
   std::vector<std::string> NewFiles;
   std::set<uint32_t> NewFeatures, NewCov;
-  CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
-                      {}, &NewCov, CFPath, true, Flags.set_cover_merge);
-  for (auto &Path : NewFiles)
-    F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
+  bool Complete =
+      CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {},
+                          &NewFeatures, {}, &NewCov, CFPath, true,
+                          Flags.set_cover_merge);
   // We are done, delete the control file if it was a temporary one.
-  if (!Flags.merge_control_file)
+  if (!CFPathOrNull)
     RemoveFile(CFPath);
+  // bolero: Callers may discard the original corpus on success. Check
+  // processing before copying and verify each write because libFuzzer
+  // can log success before writing any output. A later error leaves
+  // earlier successful writes in place.
+  if (!Complete)
+    exit(1);
+  for (auto &Path : NewFiles) {
+    Unit U = FileToVector(Path, Options.MaxLen, /*ExitOnError=*/false);
+    // This selected input contributed coverage. Skipping it now could
+    // lose coverage shared by other inputs that the merge discarded.
+    if (U.empty()) {
+      Printf("ERROR: bolero: %s was run, but is now gone, empty or not readable; "
+             "the merged corpus is not complete, so merge again\n",
+             Path.c_str());
+      exit(1);
+    }
+    std::string Written = F->WriteToOutputCorpus(U);
+    if (FileToVector(Written, 0, /*ExitOnError=*/false) != U) {
+      Printf("ERROR: bolero: could not write %s; the merged corpus is not "
+             "complete\n",
+             Written.c_str());
+      RemoveFile(Written);
+      exit(1);
+    }
+  }
 
   exit(0);
 }
@@ -642,6 +685,7 @@ ReadCorpora(const std::vector<std::string> &CorpusDirs,
 int FuzzerDriver(int *argc, char ***argv, UserCallback Callback) {
   using namespace fuzzer;
   assert(argc && argv && "Argument pointers cannot be nullptr");
+  BoleroConfirmEntry();
   std::string Argv0((*argv)[0]);
   EF = new ExternalFunctions();
   if (EF->LLVMFuzzerInitialize)

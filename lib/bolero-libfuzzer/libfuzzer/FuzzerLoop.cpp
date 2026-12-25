@@ -20,6 +20,9 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#if !LIBFUZZER_WINDOWS && !LIBFUZZER_FUCHSIA
+#include <signal.h>
+#endif
 
 #if defined(__has_include)
 #if __has_include(<sanitizer / lsan_interface.h>)
@@ -73,6 +76,7 @@ enum BoleroLibFuzzerEvent {
   kBoleroNew = 1,    // an input added coverage
   kBoleroReduce = 2, // an input replaced a larger one with the same coverage
   kBoleroDone = 3,   // the fuzzing loop ended (time, runs, or plateau)
+  kBoleroPulse = 4,  // periodic checkpoint or immediate failure checkpoint
 };
 static BoleroLibFuzzerObserver BoleroObserver = nullptr;
 
@@ -81,9 +85,10 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
     return;
   BoleroLibFuzzerStats S;
   S.Runs = TotalNumberOfRuns;
-  S.ElapsedMicros =
-      duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
-          .count();
+  // Not negative, though the system's clock may be set back.
+  S.ElapsedMicros = std::max<int64_t>(
+      0, duration_cast<microseconds>(system_clock::now() - ProcessStartTime)
+             .count());
   S.Cov = TPC.GetTotalPCCoverage();
   S.Features = Corpus.NumFeatures();
   S.CorpusUnits = Corpus.NumActiveUnits();
@@ -96,7 +101,61 @@ void Fuzzer::NotifyBoleroObserver(int Event) {
   S.PlateauDoublings = Options.PlateauDoublings > 0 ? Options.PlateauDoublings : 0;
   S.PlateauMinRuns = Options.PlateauMinRuns;
   S.StoppedOnPlateau = BoleroStoppedOnPlateau;
+  // The observer is instrumented too. Restore the comparison tables so
+  // clock-driven checkpoints cannot influence mutations for a fixed seed.
+  auto TORC4 = TPC.TORC4;
+  auto TORC8 = TPC.TORC8;
   BoleroObserver(Event, &S);
+  TPC.TORC4 = TORC4;
+  TPC.TORC8 = TORC8;
+}
+
+// bolero: Check the clock between inputs on the fuzzing thread. Coverage
+// counters reset before the next input, so periodic reporting adds no
+// target coverage. A background thread could add edges during an input.
+void Fuzzer::BoleroPulse() {
+  if (!BoleroObserver)
+    return;
+  auto Now = steady_clock::now();
+  if (Now < BoleroNextPulse)
+    return;
+  BoleroNextPulse = Now + seconds(1);
+  NotifyBoleroObserver(kBoleroPulse);
+}
+
+// bolero: Track the last edge gain for plateau detection, including
+// coverage from inputs reloaded from a shared corpus.
+void Fuzzer::BoleroProgress(int Event) {
+  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
+    BoleroLastEdges = TPC.GetTotalPCCoverage();
+    BoleroLastEdgeRun = TotalNumberOfRuns;
+  }
+  NotifyBoleroObserver(Event);
+}
+
+void Fuzzer::BoleroCheckpoint() {
+  if (BoleroLooping)
+    NotifyBoleroObserver(kBoleroPulse);
+}
+
+static int64_t Milliseconds(system_clock::time_point Time) {
+  return duration_cast<milliseconds>(Time.time_since_epoch()).count();
+}
+
+// bolero: Give the next operation a fresh per-input timeout.
+void Fuzzer::BoleroStartClock() {
+  UnitStartTime = system_clock::now();
+  if (Options.UnitTimeoutSec > 0)
+    BoleroUnitDeadline.store(Milliseconds(UnitStartTime) +
+                                 int64_t(Options.UnitTimeoutSec) * 1000,
+                             std::memory_order_relaxed);
+}
+
+void Fuzzer::BoleroInputFailed() {
+  // Reset the deadline before marking the input as failed.
+  BoleroStartClock();
+  BoleroUnitFailed.store(true, std::memory_order_relaxed);
+  BoleroCheckpoint();
 }
 
 // bolero: edge coverage has not grown for -plateau_doublings doublings of the
@@ -349,8 +408,15 @@ void Fuzzer::AlarmCallback() {
   // In Windows and Fuchsia, Alarm callback is executed by a different thread.
   // NetBSD's current behavior needs this change too.
 #if !LIBFUZZER_WINDOWS && !LIBFUZZER_NETBSD && !LIBFUZZER_FUCHSIA
-  if (!InFuzzingThread())
+  if (!InFuzzingThread()) {
+    // bolero: Under libtest, SIGALRM can reach the main thread while a
+    // worker runs the target. Forward only overdue alarms to avoid
+    // interrupting a target still within its time budget.
+    int64_t Deadline = BoleroUnitDeadline.load(std::memory_order_relaxed);
+    if (Deadline && Milliseconds(system_clock::now()) >= Deadline)
+      pthread_kill(BoleroFuzzingThread, SIGALRM);
     return;
+  }
 #endif
   if (!RunningUserCallback)
     return; // We have not started running units yet.
@@ -367,6 +433,18 @@ void Fuzzer::AlarmCallback() {
     Printf("ALARM: working on the last Unit for %zd seconds\n", Seconds);
     Printf("       and the timeout value is %d (use -timeout=N to change)\n",
            Options.UnitTimeoutSec);
+    // bolero: Shrinking or reporting timed out after the test failed.
+    // Save the original input and preserve the failure exit code.
+    if (BoleroUnitFailed.load(std::memory_order_relaxed)) {
+      Printf("==%lu== ERROR: bolero: the test failed, and then shrinking or "
+             "reporting the input hung; this is the input as it failed\n",
+             GetPid());
+      DumpCurrentUnit("crash-");
+      PrintStackTrace();
+      Printf("SUMMARY: bolero: test failure, not shrunk\n");
+      PrintFinalStats();
+      _Exit(Options.ErrorExitCode);
+    }
     DumpCurrentUnit("timeout-");
     Printf("==%lu== ERROR: libFuzzer: timeout after %d seconds\n", GetPid(),
            Seconds);
@@ -502,10 +580,13 @@ void Fuzzer::RereadOutputCorpus(size_t MaxSize) {
     if (!Corpus.HasUnit(U)) {
       if (RunOne(U.data(), U.size())) {
         CheckExitOnSrcPosOrItem();
+        // Reloaded inputs also contribute to coverage in this run.
+        BoleroProgress(kBoleroNew);
         Reloaded = true;
         if (Options.Verbosity >= 2)
           Printf("Reloaded %s\n", AdditionalCorpusPaths[i].c_str());
       }
+      BoleroPulse();
     }
   }
   if (Reloaded)
@@ -677,10 +758,11 @@ ATTRIBUTE_NOINLINE void Fuzzer::ExecuteCallback(const uint8_t *Data,
   {
     ScopedEnableMsanInterceptorChecks S;
     AllocTracer.Start(Options.TraceMalloc);
-    UnitStartTime = system_clock::now();
+    BoleroStartClock();
     TPC.ResetMaps();
     RunningUserCallback = true;
     int Res = CB(DataCopy, Size);
+    BoleroUnitDeadline.store(0, std::memory_order_relaxed);
     RunningUserCallback = false;
     UnitStopTime = system_clock::now();
     (void)Res;
@@ -737,11 +819,7 @@ void Fuzzer::ReportNewCoverage(InputInfo *II, const Unit &U) {
   NumberOfNewUnitsAdded++;
   CheckExitOnSrcPosOrItem(); // Check only after the unit is saved to corpus.
   LastCorpusUpdateRun = TotalNumberOfRuns;
-  if (TPC.GetTotalPCCoverage() > BoleroLastEdges) {
-    BoleroLastEdges = TPC.GetTotalPCCoverage();
-    BoleroLastEdgeRun = TotalNumberOfRuns;
-  }
-  NotifyBoleroObserver(II->Reduced ? kBoleroReduce : kBoleroNew);
+  BoleroProgress(II->Reduced ? kBoleroReduce : kBoleroNew);
 }
 
 // Tries detecting a memory leak on the particular input that we have just
@@ -815,6 +893,8 @@ void Fuzzer::MutateAndTestOne() {
     if (TotalNumberOfRuns >= Options.MaxNumberOfRuns)
       break;
     MaybeExitGracefully();
+    // A batch of -mutate_depth inputs can span several checkpoints.
+    BoleroPulse();
     size_t NewSize = 0;
     if (II.HasFocusFunction && !II.DataFlowTraceForFocusFunction.empty() &&
         Size <= CurrentMaxMutationLen)
@@ -876,6 +956,8 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
     SetMaxInputLen(std::min(std::max(kMinDefaultLen, MaxSize), kMaxSaneLen));
   assert(MaxInputLen > 0);
 
+  // Before the first input, which may hang or crash.
+  BoleroPulse();
   // Test the callback with empty input and never try it again.
   uint8_t dummy = 0;
   ExecuteCallback(&dummy, 0);
@@ -900,6 +982,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
     for (auto &SF : CorporaFiles) {
       auto U = FileToVector(SF.File, MaxInputLen, /*ExitOnError=*/false);
       assert(U.size() <= MaxInputLen);
+      BoleroPulse();
       RunOne(U.data(), U.size(), /*MayDeleteFile*/ false, /*II*/ nullptr,
              /*ForceAddToCorpus*/ Options.KeepSeed,
              /*FoundUniqFeatures*/ nullptr);
@@ -931,6 +1014,7 @@ void Fuzzer::ReadAndExecuteSeedCorpora(std::vector<SizedFile> &CorporaFiles) {
 }
 
 void Fuzzer::Loop(std::vector<SizedFile> &CorporaFiles) {
+  BoleroLooping = true;
   auto FocusFunctionOrAuto = Options.FocusFunction;
   DFT.Init(Options.DataFlowTrace, &FocusFunctionOrAuto, CorporaFiles,
            MD.GetRand());
@@ -1018,6 +1102,21 @@ extern "C" {
 ATTRIBUTE_INTERFACE void
 BoleroLibFuzzerSetObserver(fuzzer::BoleroLibFuzzerObserver Observer) {
   fuzzer::BoleroObserver = Observer;
+}
+
+// bolero: The target calls this on failure before aborting. Bypass the
+// periodic rate limit so even short runs can save their progress. Never
+// call the observer from a signal handler.
+// A subsequent hang preserves the original failure classification.
+ATTRIBUTE_INTERFACE void BoleroLibFuzzerCheckpoint() {
+  if (fuzzer::F)
+    fuzzer::F->BoleroInputFailed();
+}
+
+// bolero: Reset the timeout for each shrink attempt and failure callback.
+ATTRIBUTE_INTERFACE void BoleroLibFuzzerStartClock() {
+  if (fuzzer::F)
+    fuzzer::F->BoleroStartClock();
 }
 
 ATTRIBUTE_INTERFACE size_t
