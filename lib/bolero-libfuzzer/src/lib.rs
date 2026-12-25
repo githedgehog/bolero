@@ -268,6 +268,20 @@ pub mod fuzzer {
         ))
     }
 
+    /// Split `BOLERO_LIBFUZZER_ARGS` on spaces by default. A leading ASCII
+    /// unit separator selects the encoding that preserves spaces in paths.
+    fn split_flags(flags: &str) -> Vec<String> {
+        match flags.strip_prefix('\x1f') {
+            Some(flags) => flags.split('\x1f').map(ToString::to_string).collect(),
+            None => flags
+                .split(' ')
+                // A relaunch may have no flags left.
+                .filter(|flag| !flag.is_empty())
+                .map(ToString::to_string)
+                .collect(),
+        }
+    }
+
     /// Whether libFuzzer starts the binary again for these flags.
     fn relaunches(flags: &[String]) -> bool {
         const FLAGS: [&str; 6] = [
@@ -606,12 +620,8 @@ pub mod fuzzer {
         );
 
         let flags: Vec<String> = std::env::var("BOLERO_LIBFUZZER_ARGS")
-            .expect("missing libfuzzer args")
-            .split(' ')
-            // A relaunch may have no flags left.
-            .filter(|arg| !arg.is_empty())
-            .map(ToString::to_string)
-            .collect();
+            .map(|flags| split_flags(&flags))
+            .expect("missing libfuzzer args");
 
         let lookup = |name: &str| std::env::var(name).ok();
         if let Some(probed) = lookup(PROBE) {
@@ -699,7 +709,7 @@ pub mod fuzzer {
 
     #[cfg(test)]
     mod tests {
-        use super::{exact_name, libtest_name, relaunch_env};
+        use super::{exact_name, libtest_name, relaunch_env, split_flags};
 
         #[test]
         fn a_harnessed_target_is_named_to_its_relaunch() {
@@ -824,6 +834,15 @@ pub mod fuzzer {
             let args = ["bin".to_string()].into_iter();
             let declared = libtest_name("t", None, true, None, args, || None, |t| t.is_none());
             assert!(declared.is_err());
+        }
+
+        #[test]
+        fn flags_with_spaces_stay_whole() {
+            assert_eq!(split_flags("-runs=1  /a/b "), ["-runs=1", "/a/b"]);
+            assert_eq!(
+                split_flags("\x1f-artifact_prefix=/a b/\x1f/c"),
+                ["-artifact_prefix=/a b/", "/c"]
+            );
         }
 
         #[test]
