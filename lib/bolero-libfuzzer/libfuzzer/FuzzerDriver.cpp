@@ -534,6 +534,10 @@ void Merge(Fuzzer *F, FuzzingOptions &Options,
   std::sort(NewCorpus.begin(), NewCorpus.end());
 
   std::string CFPath = CFPathOrNull ? CFPathOrNull : TempPath("Merge", ".txt");
+  // bolero: Discard stale temporary control files left by earlier merges
+  // with the same PID. Preserve user-specified files for resumption.
+  if (!CFPathOrNull)
+    RemoveFile(CFPath);
   std::vector<std::string> NewFiles;
   std::set<uint32_t> NewFeatures, NewCov;
   CrashResistantMerge(Args, OldCorpus, NewCorpus, &NewFiles, {}, &NewFeatures,
@@ -541,7 +545,7 @@ void Merge(Fuzzer *F, FuzzingOptions &Options,
   for (auto &Path : NewFiles)
     F->WriteToOutputCorpus(FileToVector(Path, Options.MaxLen));
   // We are done, delete the control file if it was a temporary one.
-  if (!Flags.merge_control_file)
+  if (!CFPathOrNull)
     RemoveFile(CFPath);
 
   exit(0);
