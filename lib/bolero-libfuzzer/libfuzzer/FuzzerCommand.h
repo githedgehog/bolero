@@ -16,6 +16,7 @@
 #include "FuzzerIO.h"
 
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -139,13 +140,12 @@ public:
   // be the equivalent command line.
   std::string toString() const {
     std::stringstream SS;
-    auto test_name = std::getenv("BOLERO_TEST_NAME");
-    auto libtest_harness = std::getenv("BOLERO_LIBTEST_HARNESS");
+    auto test_name = harnessedTestName();
     auto args = getArguments();
 
     SS << "env";
 
-    if (libtest_harness) {
+    if (test_name) {
       SS << " BOLERO_LIBTEST_HARNESS=1 BOLERO_TEST_NAME=\"" << test_name << "\"";
     }
 
@@ -158,8 +158,8 @@ public:
 
     SS << " " << args[0];
 
-    if (libtest_harness) {
-      SS << " " << test_name << " --exact --nocapture --quiet --test-threads 1";
+    if (test_name) {
+      SS << " " << test_name << " --exact --include-ignored --nocapture --quiet --test-threads 1";
     }
 
     if (hasOutputFile())
@@ -171,6 +171,15 @@ public:
   }
 
 private:
+  // The test a libtest-harnessed target relaunches, or null.
+  static const char *harnessedTestName() {
+    const char *Harness = std::getenv("BOLERO_LIBTEST_HARNESS");
+    if (!Harness || !*Harness || !std::strcmp(Harness, "0"))
+      return nullptr;
+    const char *TestName = std::getenv("BOLERO_TEST_NAME");
+    return TestName && *TestName ? TestName : nullptr;
+  }
+
   Command(Command &&Other) = delete;
   Command &operator=(Command &&Other) = delete;
 
