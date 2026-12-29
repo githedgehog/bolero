@@ -5,7 +5,10 @@ use bolero_engine::{
     rng, Engine, Failure, Seed, TargetLocation, Test,
 };
 use core::{fmt, mem::size_of, time::Duration};
-use std::path::PathBuf;
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 type ExhastiveDriver = Box<Object<exhaustive::Driver>>;
 
@@ -17,6 +20,9 @@ type ExhastiveDriver = Box<Object<exhaustive::Driver>>;
 /// from an archive, where `file!()` names a path that no longer exists. They
 /// are replayed after `crashes` and before `corpus` in the target's own work
 /// directory, in a random order, and how many depends on [`CORPUS_REPLAY_ENV`].
+///
+/// A listed directory that does not exist supplies no inputs. If one exists
+/// but cannot be read, the test fails.
 pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
 
 /// How much of [`CORPUS_DIRS_ENV`] to replay: `sample` (the default) or `all`.
@@ -96,35 +102,61 @@ impl From<input::RngTest> for NamedTest {
     }
 }
 
-/// Every file directly in `dir`, skipping dotfiles, as an input; nothing when
-/// `dir` is `None` or cannot be read.
-fn dir_tests(dir: Option<PathBuf>) -> impl Iterator<Item = NamedTest> {
-    dir.and_then(|dir| std::fs::read_dir(dir).ok())
-        .into_iter()
-        .flat_map(move |dir| {
-            dir.filter_map(Result::ok)
-                .map(|item| item.path())
-                .filter(|path| path.is_file())
-                .filter(|path| {
-                    !path
-                        .file_name()
-                        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-                })
-                .map(move |path| NamedTest {
-                    name: format!("{}", path.display()),
-                    data: input::Test::File(input::FileTest { path }),
-                    timing: Timing::Limited,
-                })
-        })
+/// Every file directly in `dir`, skipping dotfiles, as an input. A missing
+/// directory has none, and a dangling link is not one. Any other failure to
+/// read the directory or examine an entry is an error naming the path.
+fn dir_tests(dir: PathBuf) -> Result<impl Iterator<Item = Result<NamedTest, String>>, String> {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(unreadable(&dir, error)),
+    };
+    let is_file = |path: &Path| match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(unreadable(path, error)),
+    };
+    Ok(entries.into_iter().flatten().filter_map(move |entry| {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => return Some(Err(unreadable(&dir, error))),
+        };
+        let hidden = path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+        if hidden {
+            return None;
+        }
+        match is_file(&path) {
+            Ok(true) => Some(Ok(NamedTest {
+                name: format!("{}", path.display()),
+                data: input::Test::File(input::FileTest { path }),
+                timing: Timing::Limited,
+            })),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }))
+}
+
+fn unreadable(path: &Path, error: std::io::Error) -> String {
+    format!("could not read {}: {error}", path.display())
 }
 
 /// The inputs in every directory of a [`CORPUS_DIRS_ENV`]-style list, in
-/// order; empty entries and unreadable directories contribute nothing.
-fn listed_dir_tests(dirs: Option<std::ffi::OsString>) -> impl Iterator<Item = NamedTest> {
-    dirs.into_iter()
-        .flat_map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .flat_map(|dir| dir_tests(Some(dir)))
+/// order. Empty entries and missing directories contribute nothing. The first
+/// path that cannot be read is an error: whoever listed it expects its inputs
+/// to run.
+fn listed_dir_tests(dirs: Option<std::ffi::OsString>) -> Result<Vec<NamedTest>, String> {
+    let mut tests = vec![];
+    for dir in dirs.iter().flat_map(std::env::split_paths) {
+        if !dir.as_os_str().is_empty() {
+            for test in dir_tests(dir)? {
+                tests.push(test?);
+            }
+        }
+    }
+    Ok(tests)
 }
 
 /// A group of test inputs. A timeout stops iteration over this group
@@ -228,7 +260,8 @@ impl TestEngine {
     /// test runs -- an archived test binary, or one built with
     /// `--remap-path-prefix`. That is not an error. The only caller reads a
     /// corpus directory that is already optional, so an unresolvable work dir
-    /// means "no corpus files", exactly as an absent directory does.
+    /// means "no corpus files", exactly as an absent directory does. So does an
+    /// unreadable one, as a remapped path may lead anywhere.
     fn sub_dir<'a, D: Iterator<Item = &'a str>>(&self, dirs: D) -> Option<PathBuf> {
         let mut fuzz_target_path = self.location.work_dir()?;
 
@@ -241,13 +274,18 @@ impl TestEngine {
         &self,
         sub_dirs: D,
     ) -> impl Iterator<Item = NamedTest> {
-        dir_tests(self.sub_dir(sub_dirs))
+        self.sub_dir(sub_dirs)
+            .and_then(|dir| dir_tests(dir).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
     }
 
     /// The listed corpus to replay, and how many generated inputs remain.
     fn listed_corpus_tests(&self, mode: CorpusReplay) -> (Vec<NamedTest>, usize) {
         let iterations = self.rng_cfg.iterations_or_default();
-        let tests: Vec<_> = listed_dir_tests(std::env::var_os(CORPUS_DIRS_ENV)).collect();
+        let tests = listed_dir_tests(std::env::var_os(CORPUS_DIRS_ENV))
+            .unwrap_or_else(|error| panic!("{CORPUS_DIRS_ENV}: {error}"));
         budget_listed_tests(tests, iterations, mode)
     }
 
@@ -765,6 +803,8 @@ mod corpus_dirs_tests {
 
     fn names(dirs: Option<std::ffi::OsString>) -> Vec<String> {
         let mut names: Vec<_> = listed_dir_tests(dirs)
+            .unwrap()
+            .into_iter()
             .map(|test| {
                 let input::Test::File(file) = test.data else {
                     panic!("a listed directory yields only files");
@@ -800,6 +840,43 @@ mod corpus_dirs_tests {
         assert!(names(None).is_empty());
         assert!(names(Some("".into())).is_empty());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_directory_that_cannot_be_read_is_an_error() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("bolero-unreadable-{}", std::process::id()));
+        let (good, bad) = (root.join("good"), root.join("bad"));
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(good.join("a"), b"a").unwrap();
+        std::fs::write(bad.join("b"), b"b").unwrap();
+        // A dangling link is not an input, and not an error.
+        symlink("missing", good.join("dangling")).unwrap();
+        let refused = |dir: &Path, named: &Path| {
+            let list = std::env::join_paths([&good, dir]).unwrap();
+            let error = listed_dir_tests(Some(list)).err().expect("an error");
+            assert!(error.contains(&named.display().to_string()), "{error}");
+        };
+        assert_eq!(names(Some(good.clone().into())), ["a"]);
+
+        // These two fail for every user, root included.
+        refused(&good.join("a"), &good.join("a"));
+        symlink("loop", bad.join("loop")).unwrap();
+        refused(&bad, &bad.join("loop"));
+        std::fs::remove_file(bad.join("loop")).unwrap();
+
+        // The files cannot be listed (0o000), or listed but not opened (0o444).
+        for mode in [0o000, 0o444] {
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(mode)).unwrap();
+            // Root can still read a directory with no permission bits.
+            if std::fs::metadata(bad.join("b")).is_err() {
+                refused(&bad, &bad);
+            }
+        }
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
