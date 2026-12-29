@@ -5,6 +5,9 @@
 //! corpus is available, run the command unchanged. The wrapper uses exec so the
 //! runner sees the test's own exit status.
 //!
+//! In both forms, a missing corpus directory supplies no inputs. If one exists
+//! but cannot be read, exit with status 2 and name it.
+//!
 //! `replay <root> [--jobs N] -- [<name>=]<test binary>...` runs each
 //! non-ignored test in its own process in the current directory. The root must
 //! exist and can be read-only. Print a line for each test and the tail of any
@@ -27,10 +30,11 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{
     ffi::OsString,
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -61,16 +65,26 @@ fn corpus_named() -> bool {
     std::env::var_os(CORPUS_DIRS).is_some_and(|dirs| !dirs.is_empty())
 }
 
+/// A saved corpus and the number of inputs in it.
+struct Kept {
+    corpus: PathBuf,
+    inputs: usize,
+}
+
 /// Finds a nonempty saved corpus unless the caller supplied one.
-fn kept_corpus(root: &Path, binary: &str, test: &str) -> Option<PathBuf> {
+fn kept_corpus(root: &Path, binary: &str, test: &str) -> Result<Option<Kept>> {
     if corpus_named() {
-        return None;
+        return Ok(None);
     }
     let dir = PropertyDir::new(root, binary, test);
     // An interrupted swap may have left the inputs in `corpus.old`.
-    [dir.corpus(), dir.corpus_old()]
-        .into_iter()
-        .find(|corpus| inputs(corpus) > 0)
+    for corpus in [dir.corpus(), dir.corpus_old()] {
+        let inputs = count_inputs(&corpus)?;
+        if inputs > 0 {
+            return Ok(Some(Kept { corpus, inputs }));
+        }
+    }
+    Ok(None)
 }
 
 fn wrapper(command: &[OsString]) -> Result<u8> {
@@ -84,8 +98,8 @@ fn wrapper(command: &[OsString]) -> Result<u8> {
         }
         let runner = runner::detect(|name| std::env::var(name).ok())?;
         let property = runner.property();
-        if let Some(corpus) = kept_corpus(&root, &property.binary, &property.test) {
-            cmd.env(CORPUS_DIRS, as_list(&corpus)?);
+        if let Some(kept) = kept_corpus(&root, &property.binary, &property.test)? {
+            cmd.env(CORPUS_DIRS, as_list(&kept.corpus)?);
         }
     }
     let error = cmd.exec();
@@ -108,14 +122,18 @@ fn runner(args: &[OsString]) -> Result<u8> {
     }
     process::catch_stop_signals();
     let total = tests.len();
+    let replayed = AtomicUsize::new(0);
     let results = run::each_test(tests, jobs, |test| {
-        let corpus = kept_corpus(&root, &test.binary.name, &test.name);
+        let kept = kept_corpus(&root, &test.binary.name, &test.name)?;
         let start = Instant::now();
-        let (status, output) =
-            process::run_captured(command(test, corpus.as_deref())?, Duration::MAX)?;
+        let command = command(test, kept.as_ref().map(|kept| kept.corpus.as_path()))?;
+        let (status, output) = process::run_captured(command, Duration::MAX)?;
         let outcome = Outcome::of(status);
-        let note = match &corpus {
-            Some(corpus) => format!("  ({} kept inputs)", inputs(corpus)),
+        let note = match &kept {
+            Some(kept) => {
+                replayed.fetch_add(1, Ordering::Relaxed);
+                format!("  ({} kept inputs)", kept.inputs)
+            }
             None => String::new(),
         };
         // Keep each result and its output together when tests run in parallel.
@@ -129,13 +147,10 @@ fn runner(args: &[OsString]) -> Result<u8> {
         }
         Ok(outcome)
     })?;
-    let replayed = results
-        .iter()
-        .filter(|(t, _)| kept_corpus(&root, &t.binary.name, &t.name).is_some())
-        .count();
     let passed = run::summarize(&results, total);
     println!(
-        "{replayed} of them replayed a corpus kept under {}",
+        "{} of them replayed a corpus kept under {}",
+        replayed.into_inner(),
         root.display()
     );
     Ok(run::exit_status(passed, total))
@@ -156,12 +171,27 @@ fn command(test: &Test, corpus: Option<&Path>) -> Result<Command> {
 }
 
 /// Counts inputs available for replay. Bolero reads only non-hidden files
-/// directly inside the directory and may sample them.
-fn inputs(corpus: &Path) -> usize {
-    std::fs::read_dir(corpus).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|e| e.path().is_file() && !e.file_name().as_encoded_bytes().starts_with(b"."))
-            .count()
-    })
+/// directly inside the directory and may sample them. A missing directory
+/// counts as empty. Return any other error, or the test would pass without
+/// replaying its corpus.
+fn count_inputs(corpus: &Path) -> Result<usize> {
+    let reading = |path: &Path| format!("reading {}", path.display());
+    let entries = match std::fs::read_dir(corpus) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        r => r.with_context(|| reading(corpus))?,
+    };
+    let mut n = 0;
+    for entry in entries {
+        let entry = entry.with_context(|| reading(corpus))?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            // A dangling link is not an input.
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            r => n += usize::from(r.with_context(|| reading(&path))?.is_file()),
+        }
+    }
+    Ok(n)
 }

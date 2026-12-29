@@ -258,6 +258,61 @@ fn replay_adds_the_kept_corpus() {
     );
 }
 
+/// A corpus that cannot be read must not pass for an absent one.
+#[test]
+fn replay_refuses_a_corpus_it_cannot_read() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let bin = tempfile::tempdir().unwrap();
+    let binary = bin.path().join("props");
+    fs::write(&binary, BARE).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("props/bare");
+    let corpus = dir.join("corpus");
+    fs::create_dir_all(&dir).unwrap();
+
+    let refused = |named: &Path| {
+        let wrapped = tool(
+            &["replay", "--", "echo", "ran"],
+            &[
+                ("NEXTEST_BINARY_ID", "props"),
+                ("NEXTEST_TEST_NAME", "bare"),
+                ("BOLERO_CAMPAIGN_REPLAY_ROOT", root_str(root.path())),
+            ],
+        );
+        let alone = tool(
+            &["replay", root_str(root.path()), "--", root_str(&binary)],
+            &[],
+        );
+        for out in [wrapped, alone] {
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(named.to_str().unwrap()), "{stderr}");
+        }
+    };
+
+    // These two fail for every user, root included.
+    fs::write(&corpus, "").unwrap();
+    refused(&corpus);
+    fs::remove_file(&corpus).unwrap();
+    fs::create_dir(&corpus).unwrap();
+    fs::write(corpus.join("input"), "x").unwrap();
+    symlink("loop", corpus.join("loop")).unwrap();
+    refused(&corpus.join("loop"));
+    fs::remove_file(corpus.join("loop")).unwrap();
+
+    // The files cannot be listed (0o000), or listed but not opened (0o444).
+    for mode in [0o000, 0o444] {
+        fs::set_permissions(&corpus, fs::Permissions::from_mode(mode)).unwrap();
+        // Root can still read a directory with no permission bits.
+        if fs::metadata(corpus.join("input")).is_err() {
+            refused(&corpus);
+        }
+    }
+    fs::set_permissions(&corpus, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A test binary with libtest's harness: `m::kept` and `m::fresh` print the
 /// corpus they replay, and `m::fail` fails.
 const HARNESSED: &str = r#"#!/bin/sh
