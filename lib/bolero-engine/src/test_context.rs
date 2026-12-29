@@ -324,6 +324,36 @@ mod std_impl {
     }
 }
 
+/// Returns `false` while the test engine replays an input from a file: a saved
+/// crash or corpus entry. Returns `true` for any other input, and outside a
+/// bolero test harness.
+///
+/// A test that checks how its generator behaves, such as how often it yields a
+/// valid value, can use this to count only generated inputs. Replayed files
+/// were chosen for the coverage or failure they caused, so they do not follow
+/// the generator's distribution.
+///
+/// Only the default test engine (used by `cargo test`) reports files. The other
+/// engines, which also mutate the inputs that they load, always return `true`.
+/// So does any thread but the one that runs the test.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let (mut drawn, mut valid) = (0, 0);
+/// bolero::check!().with_type::<Packet>().for_each(|packet| {
+///     if bolero::is_generated_input() {
+///         drawn += 1;
+///         valid += usize::from(packet.is_valid());
+///     }
+///     // ... check the property for every input ...
+/// });
+/// assert!(valid * 2 >= drawn);
+/// ```
+pub fn is_generated_input() -> bool {
+    with_context(|ctx| ctx.input.file.is_none()).unwrap_or(true)
+}
+
 #[cfg(kani)]
 pub use kani_impl::{
     clear_on_failure, current_context, invoke_on_failure, is_active, on_failure, update,

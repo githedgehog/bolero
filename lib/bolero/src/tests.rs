@@ -262,6 +262,16 @@ fn test_context_seed() {
 }
 
 #[test]
+fn test_context_generated_input() {
+    assert!(is_generated_input(), "true outside a harness");
+
+    check!().with_iterations(5).for_each(|_input: &[u8]| {
+        let ctx = current_context().unwrap();
+        assert_eq!(is_generated_input(), ctx.input.file.is_none());
+    });
+}
+
+#[test]
 fn test_context_exhaustive() {
     let num_iters = AtomicUsize::new(0);
 

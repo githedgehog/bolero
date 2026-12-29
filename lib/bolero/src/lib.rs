@@ -45,8 +45,8 @@ pub use bolero_engine::{self, __item_path__, TargetLocation};
 pub use bolero_engine::{Driver, Engine, Test};
 
 pub use bolero_engine::{
-    current_context, is_active, on_failure, with_context, EngineKind, RunPhase, TestInput,
-    TestRunContext,
+    current_context, is_active, is_generated_input, on_failure, with_context, EngineKind, RunPhase,
+    TestInput, TestRunContext,
 };
 
 #[cfg(test)]
