@@ -962,6 +962,35 @@ mod corpus_dirs_tests {
     }
 
     #[test]
+    fn only_an_input_from_a_file_is_not_generated() {
+        let engine = TestEngine::new(TargetLocation {
+            package_name: "bolero",
+            manifest_dir: "",
+            module_path: "bolero",
+            file: "",
+            line: 0,
+            item_path: "",
+            test_name: Some("generated".into()),
+        });
+        let generated = || NamedTest::from(input::RngTest { seed: 0 });
+        let inputs = [generated(), file("a", Timing::Untimed), generated()];
+        let mut seen = vec![];
+        engine.run_inputs(
+            vec![Box::new(inputs.into_iter())],
+            &mut seen,
+            |seen, _| {
+                seen.push(bolero_engine::is_generated_input());
+                Ok(true)
+            },
+            false,
+        );
+        // Restore panic reporting so assertion failures are visible.
+        bolero_engine::panic::forward_panic(true);
+        assert_eq!(seen, [true, false, true]);
+        assert!(bolero_engine::is_generated_input(), "no harness is running");
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_is_named() {
         let path =
             std::env::temp_dir().join(format!("bolero-no-such-input-{}", std::process::id()));
