@@ -226,6 +226,18 @@ fn budget_listed_tests(
     tests
 }
 
+/// What to print for a failure. A generated input's `error` gives the seed that
+/// reproduces it. Name the file of a replayed one: it cannot be found otherwise,
+/// and the next run may not pick it again.
+fn failure_report(data: &input::Test, error: &str) -> String {
+    match data {
+        input::Test::File(file) => {
+            format!("{error}\nfailed on the input in {}\n", file.path.display())
+        }
+        input::Test::Rng(_) => format!("{error}\n"),
+    }
+}
+
 impl TestEngine {
     #[allow(dead_code)]
     pub fn new(location: TargetLocation) -> Self {
@@ -689,7 +701,7 @@ impl TestEngine {
                         bolero_engine::panic::forward_panic(true);
                         outcome.on_exit(outcome::ExitReason::TestFailure);
                         drop(outcome);
-                        eprintln!("{err}");
+                        eprint!("{}", failure_report(&input.data, &err));
                         panic!("test failed");
                     }
                 }
@@ -1065,6 +1077,17 @@ mod corpus_dirs_tests {
             .read_into(&mut vec![])
             .unwrap_err();
         assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_failure_names_the_file_it_was_replayed_from() {
+        let replayed = file("corpus/a", Timing::Untimed).data;
+        assert_eq!(
+            failure_report(&replayed, "it broke"),
+            "it broke\nfailed on the input in corpus/a\n"
+        );
+        let generated = input::Test::Rng(input::RngTest { seed: 0 });
+        assert_eq!(failure_report(&generated, "it broke"), "it broke\n");
     }
 
     #[test]
