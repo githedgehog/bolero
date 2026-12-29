@@ -27,13 +27,12 @@ pub const CORPUS_DIRS_ENV: &str = "BOLERO_CORPUS_DIRS";
 
 /// How much of [`CORPUS_DIRS_ENV`] to replay: `sample` (the default) or `all`.
 ///
-/// `sample` spends at most half of the test's own budget on them, so a run
-/// costs what it did and generated inputs keep the other half: a test that
-/// asserts something about its generator's distribution still has a sample
-/// to assert it on. Each replayed file counts as one of the test's iterations,
-/// so a test asking for 64 runs 64 inputs, up to 32 of them from the corpus.
-/// A test limited by time instead replays only during the first half of its
-/// limit. The order is random, so successive runs work through a corpus
+/// `sample` replays at most half as many files as the test asks for iterations,
+/// on top of those iterations: a test asking for 64 generates 64 inputs and
+/// replays up to 32 files. A test may ask for just enough iterations to assert
+/// something about its generator's distribution, and replayed files are no
+/// sample of that. A time limit covers both, and replay gets only the first
+/// half of it. The order is random, so successive runs work through a corpus
 /// larger than the budget.
 ///
 /// `all` replays every listed file without consuming the test's iteration
@@ -194,15 +193,15 @@ fn time_check(timing: Timing, elapsed: Duration, limit: Option<Duration>) -> Tim
     }
 }
 
-/// Applies `mode` to the listed corpus: `Sample` shuffles it and keeps at
-/// most half the iteration budget and half the time for it, `All` keeps every
-/// file and lifts the time limit from it. Returns the inputs to replay and the
-/// iterations left for generated inputs.
+/// Applies `mode` to the listed corpus and returns the inputs to replay.
+/// `Sample` shuffles it, keeps at most half as many files as `iterations`, and
+/// gives them half the time. `All` keeps every file and lifts the time limit
+/// from it.
 fn budget_listed_tests(
     mut tests: Vec<NamedTest>,
     iterations: usize,
     mode: CorpusReplay,
-) -> (Vec<NamedTest>, usize) {
+) -> Vec<NamedTest> {
     use rand::{
         rngs::{StdRng, SysRng},
         seq::SliceRandom,
@@ -214,7 +213,6 @@ fn budget_listed_tests(
             for test in &mut tests {
                 test.timing = Timing::Untimed;
             }
-            (tests, iterations)
         }
         CorpusReplay::Sample => {
             let mut rng = StdRng::try_from_rng(&mut SysRng).expect("failed to seed from the OS");
@@ -223,10 +221,9 @@ fn budget_listed_tests(
             for test in &mut tests {
                 test.timing = Timing::FirstHalf;
             }
-            let remaining = iterations - tests.len();
-            (tests, remaining)
         }
     }
+    tests
 }
 
 impl TestEngine {
@@ -281,8 +278,8 @@ impl TestEngine {
             .filter_map(Result::ok)
     }
 
-    /// The listed corpus to replay, and how many generated inputs remain.
-    fn listed_corpus_tests(&self, mode: CorpusReplay) -> (Vec<NamedTest>, usize) {
+    /// The listed corpus to replay.
+    fn listed_corpus_tests(&self, mode: CorpusReplay) -> Vec<NamedTest> {
         let iterations = self.rng_cfg.iterations_or_default();
         let tests = listed_dir_tests(std::env::var_os(CORPUS_DIRS_ENV))
             .unwrap_or_else(|error| panic!("{CORPUS_DIRS_ENV}: {error}"));
@@ -326,7 +323,12 @@ impl TestEngine {
 
     #[cfg(not(fuzzing_random))]
     fn tests(&self) -> Vec<Inputs> {
-        let (listed, generated) = self.listed_corpus_tests(CorpusReplay::from_env());
+        self.tests_with(self.listed_corpus_tests(CorpusReplay::from_env()))
+    }
+
+    /// Everything to run, with `listed` as the listed corpus.
+    #[cfg(not(fuzzing_random))]
+    fn tests_with(&self, listed: Vec<NamedTest>) -> Vec<Inputs> {
         let before = self
             .seed_tests()
             .map(|t| t.into())
@@ -336,7 +338,10 @@ impl TestEngine {
         let after = self
             .file_tests(["corpus"].iter().cloned())
             .chain(self.file_tests(["afl_state", "queue"].iter().cloned()))
-            .chain(self.rng_tests(generated).map(|t| t.into()));
+            .chain(
+                self.rng_tests(self.rng_cfg.iterations_or_default())
+                    .map(|t| t.into()),
+            );
         vec![
             Box::new(before),
             Box::new(listed.into_iter()),
@@ -899,10 +904,9 @@ mod corpus_dirs_tests {
     }
 
     #[test]
-    fn a_sample_spends_at_most_half_the_iteration_budget_on_the_corpus() {
-        let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::Sample);
+    fn a_sample_replays_at_most_half_as_many_files_as_iterations() {
+        let replayed = budget_listed_tests(files(100), 16, CorpusReplay::Sample);
         assert_eq!(replayed.len(), 8);
-        assert_eq!(generated, 8);
         assert!(replayed.iter().all(|t| t.timing == Timing::FirstHalf));
         let names = sorted_names(&replayed);
         assert!(names.windows(2).all(|w| w[0] != w[1]), "no input twice");
@@ -910,27 +914,39 @@ mod corpus_dirs_tests {
     }
 
     #[test]
-    fn a_small_corpus_leaves_the_rest_of_the_budget_to_generated_inputs() {
-        let (replayed, generated) = budget_listed_tests(files(5), 16, CorpusReplay::Sample);
-        assert_eq!(sorted_names(&replayed), [0, 1, 2, 3, 4]);
-        assert_eq!(generated, 11);
+    fn a_corpus_smaller_than_its_share_is_replayed_whole() {
+        for iterations in [16, usize::MAX] {
+            let replayed = budget_listed_tests(files(5), iterations, CorpusReplay::Sample);
+            assert_eq!(sorted_names(&replayed), [0, 1, 2, 3, 4]);
+        }
+        let replayed = budget_listed_tests(files(5), 1, CorpusReplay::Sample);
+        assert!(replayed.is_empty(), "half of one iteration is no file");
+    }
 
-        let (replayed, generated) = budget_listed_tests(files(5), 1, CorpusReplay::Sample);
-        assert!(
-            replayed.is_empty(),
-            "a budget of one leaves nothing to replay"
-        );
-        assert_eq!(generated, 1);
-
-        let (replayed, generated) = budget_listed_tests(files(5), usize::MAX, CorpusReplay::Sample);
-        assert_eq!(replayed.len(), 5);
-        assert_eq!(generated, usize::MAX - 5);
+    #[test]
+    fn a_corpus_takes_no_iteration_from_the_generator() {
+        let mut engine = engine();
+        // Override any environment configuration.
+        engine.rng_cfg.iterations = Some(16);
+        engine.rng_cfg.seed = None;
+        for (mode, expected) in [(CorpusReplay::Sample, 8), (CorpusReplay::All, 100)] {
+            let count = |generated: bool| {
+                engine
+                    .tests_with(budget_listed_tests(files(100), 16, mode))
+                    .into_iter()
+                    .flatten()
+                    .filter(|test| matches!(test.data, input::Test::Rng(_)) == generated)
+                    .count()
+            };
+            assert_eq!(count(true), 16, "{mode:?}");
+            assert_eq!(count(false), expected, "{mode:?}");
+        }
     }
 
     #[test]
     fn a_sample_is_not_always_the_same_prefix() {
         let first = |_| {
-            budget_listed_tests(files(1000), 8, CorpusReplay::Sample).0[0]
+            budget_listed_tests(files(1000), 8, CorpusReplay::Sample)[0]
                 .name
                 .clone()
         };
@@ -942,11 +958,10 @@ mod corpus_dirs_tests {
     }
 
     #[test]
-    fn all_replays_every_file_untimed_and_keeps_the_budget() {
-        let (replayed, generated) = budget_listed_tests(files(100), 16, CorpusReplay::All);
+    fn all_replays_every_file_untimed() {
+        let replayed = budget_listed_tests(files(100), 16, CorpusReplay::All);
         assert_eq!(sorted_names(&replayed), (0..100).collect::<Vec<_>>());
         assert!(replayed.iter().all(|t| t.timing == Timing::Untimed));
-        assert_eq!(generated, 16);
     }
 
     #[test]
@@ -965,11 +980,8 @@ mod corpus_dirs_tests {
         assert_eq!(time_check(Timing::FirstHalf, at(11), None), TimeCheck::Run);
     }
 
-    /// Returns the name and iteration number of each input that ran.
-    /// Generated inputs use the name `generated`. The test sleeps for 510 ms
-    /// on inputs named `slow`.
-    fn run(limit: Duration, parts: Vec<Inputs>) -> Vec<(String, u64)> {
-        let mut engine = TestEngine::new(TargetLocation {
+    fn engine() -> TestEngine {
+        TestEngine::new(TargetLocation {
             package_name: "bolero",
             manifest_dir: "",
             module_path: "bolero",
@@ -977,7 +989,14 @@ mod corpus_dirs_tests {
             line: 0,
             item_path: "",
             test_name: Some("run".into()),
-        });
+        })
+    }
+
+    /// Returns the name and iteration number of each input that ran.
+    /// Generated inputs use the name `generated`. The test sleeps for 510 ms
+    /// on inputs named `slow`.
+    fn run(limit: Duration, parts: Vec<Inputs>) -> Vec<(String, u64)> {
+        let mut engine = engine();
         // Set the limit directly to override any environment configuration.
         engine.rng_cfg.test_time = Some(limit);
         let mut ran = vec![];
