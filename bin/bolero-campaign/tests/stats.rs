@@ -195,6 +195,68 @@ fn found(campaign: &str, test: &str, exit: i32, before: &[&str], findings: &[&st
     r.to_string()
 }
 
+/// An input that fails only in the merge leaves a passing run, whose row would
+/// clear an earlier finding from the calibration.
+#[test]
+fn an_input_that_failed_in_the_merge_is_a_finding() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    fs::write(r.join(".started"), "now\n").unwrap();
+    let done = report(true, 20_010, 55);
+    let run = |test: &str, merge: serde_json::Value, files: &[&str]| {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&record("now", test, 0, &[])).unwrap();
+        record["merge"] = merge;
+        let dir = format!("b/{test}");
+        fs::create_dir_all(r.join(&dir).join("merge.artifacts")).unwrap();
+        let record = record.to_string();
+        let mut all = vec![("report.json", done.as_str()), ("record.json", &record)];
+        all.extend(files.iter().map(|&file| (file, "x")));
+        property(r, &dir, &all);
+    };
+    let kept = serde_json::json!({"outcome": "kept", "reason": "why"});
+    run("crashed", kept.clone(), &["merge.artifacts/crash-1"]);
+    run("slow", kept.clone(), &["merge.artifacts/slow-unit-1"]);
+    // Ran out of time, say.
+    run("stopped", kept, &[]);
+    // From an earlier run, as this one was not merged.
+    run(
+        "unmerged",
+        serde_json::Value::Null,
+        &["merge.artifacts/crash-1"],
+    );
+
+    let (summary, rows) = stats(r);
+    let found: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["test"].as_str().unwrap(),
+                row["artifacts"].as_u64().unwrap(),
+                row["classes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"finding".into()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("crashed", 1, true),
+            ("slow", 0, false),
+            ("stopped", 0, false),
+            ("unmerged", 0, false)
+        ]
+    );
+    let failed = summary.split("inputs that failed").nth(1).expect(&summary);
+    assert!(
+        failed.contains("b/crashed/merge.artifacts/crash-1\n"),
+        "{summary}"
+    );
+    assert_eq!(failed.matches("merge.artifacts").count(), 1, "{summary}");
+}
+
 /// Attribute each row and artifact to the correct campaign.
 #[test]
 fn only_this_campaigns_results_count() {

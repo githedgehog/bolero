@@ -348,7 +348,15 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
             let wrapped = record.is_some();
             let record = record.unwrap_or_default();
             let failed = record.exit.is_some_and(|e| !e.passed());
-            let failing = record.failing(&property)?;
+            let in_dir = |dir: PathBuf, names: Vec<String>| {
+                names.into_iter().map(move |name| dir.join(name))
+            };
+            let mut failing: Vec<_> =
+                in_dir(property.artifacts(), record.failing(&property)?).collect();
+            failing.extend(in_dir(
+                property.merge_artifacts(),
+                record.failing_in_merge(&property)?,
+            ));
             let inputs = !record.artifacts_before.is_empty()
                 || match property.kept_corpus() {
                     Some(corpus) => count_files(&corpus)? > 0,
@@ -410,10 +418,7 @@ fn collect(root: &Path) -> Result<(Vec<Row>, Option<String>)> {
                 earlier,
                 wrapped,
                 exit: record.exit,
-                failing: failing
-                    .iter()
-                    .map(|name| property.artifacts().join(name))
-                    .collect(),
+                failing,
                 fuzzed,
                 source,
                 counters,

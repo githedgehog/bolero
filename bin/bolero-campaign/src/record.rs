@@ -92,6 +92,16 @@ impl Record {
         Ok(names)
     }
 
+    /// The inputs that failed as this run's corpus was merged, which the
+    /// wrapper leaves in `dir` with the corpus until the next merge.  It passes
+    /// the property all the same, so only this shows them.
+    pub fn failing_in_merge(&self, dir: &PropertyDir) -> Result<Vec<String>> {
+        match self.merge {
+            Some(Merge::Kept { .. }) => failing_inputs(&dir.merge_artifacts()),
+            Some(Merge::Merged { .. }) | None => Ok(Vec::new()),
+        }
+    }
+
     /// Replaces `record.json` in `dir`.
     pub fn write(&self, dir: &PropertyDir) -> Result<()> {
         let (path, partial) = (dir.record(), dir.record_partial());
